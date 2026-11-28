@@ -6,8 +6,9 @@
 // in the shared sheet system, every mutation re-fetches, and a save only
 // ever sends the fields it means to change (§5 R-7: the event-capacity
 // floor now bites only when capacity is actually reduced, server-side).
-import { api, esc, money, nice, niceShort, clock, getToken } from './api.js?v=20261128-109';
-import { standardizeArea, findVendorSpot, spotLabel } from './floorplan.js?v=20261128-109';
+import { api, esc, money, nice, niceShort, clock, getToken } from './api.js?v=20261128-110';
+import { standardizeArea, findVendorSpot, spotLabel } from './floorplan.js?v=20261128-110';
+import { vendorIdentityKey, normalizeSpace } from './data.js?v=20261128-110';
 
 const stamp = v => v ? new Date(v).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
 const intOr = (v, f) => { const n = parseInt(v, 10); return Number.isInteger(n) && n >= 0 ? n : f; };
@@ -544,7 +545,22 @@ export function renderArchive(ctx, root) {
       .sort((x, y) => String(y.date).localeCompare(String(x.date)));
     const sel = root.querySelector('#su-arch-event');
     sel.innerHTML = '<option value="">All archived events</option>' + archived.map(e => `<option value="${esc(e.id)}" ${String(e.id) === archView.eventId ? 'selected' : ''}>${esc(nice(e.date))} — ${esc((a.locations || []).find(l => String(l.id) === String(e.location_id))?.name || e.title || '')}</option>`).join('');
-    const rows = (a.applications || []).filter(b => archived.some(e => String(e.id) === String(b.event_id)));
+    // §117 (Scott, Nov 28, 2026): the archive listed BOOKINGS only, so
+    // vendors who attended on imported records never appeared here at
+    // all. Imported attendees for the archived events are now added —
+    // but only where the vendor has no booking at that same event (the
+    // live roster's identity rule, scoped per event), so every booking
+    // card already here stays exactly as it was and nobody doubles up.
+    const archivedIds = new Set(archived.map(e => String(e.id)));
+    const evOf = id => archived.find(e => String(e.id) === String(id));
+    const locName = e => (a.locations || []).find(l => String(l.id) === String(e?.location_id))?.name || '';
+    const bookingRows = (a.applications || []).filter(b => archivedIds.has(String(b.event_id))).map(b => ({ ...b, imported: false }));
+    const bookedKeys = new Set(bookingRows.map(b => String(b.event_id) + '|' + vendorIdentityKey(b)));
+    const importedRows = (a.importedAttendees || []).filter(i => archivedIds.has(String(i.event_id)) && !bookedKeys.has(String(i.event_id) + '|' + vendorIdentityKey(i))).map(i => {
+      const e = evOf(i.event_id);
+      return { ...i, imported: true, status: i.cancelled ? 'cancelled' : (i.payment_status || 'paid'), date: e?.date || '', location: locName(e), space: normalizeSpace(i.space) || i.space || '' };
+    });
+    const rows = [...bookingRows, ...importedRows];
     const q = archView.q.trim().toLowerCase();
     const found = rows.filter(b => (!archView.eventId || String(b.event_id) === archView.eventId)
       && (!q || [b.business, b.name, b.email, b.phone, b.category, b.date, b.location, b.space, b.status].some(v => String(v || '').toLowerCase().includes(q))));
@@ -555,7 +571,7 @@ export function renderArchive(ctx, root) {
         <div class="contact">${esc(niceShort(b.date))} · ${esc(b.location || '')} · ${esc(b.space || '')}</div></div>
         <span class="status neutral">${esc(b.status)}</span></div>
         ${spotOf(b) ? `<div class="chips"><span class="status neutral">📍 Spot ${esc(spotOf(b))}</span></div>` : ''}
-        <p class="note"><strong>Booking ID:</strong> ${esc(b.id || '—')}<br>${esc(b.category || '')}<br>${esc(b.name || '')} · ${esc(b.email || '')} · ${esc(b.phone || '')}</p>
+        <p class="note"><strong>${b.imported ? 'Record:' : 'Booking ID:'}</strong> ${b.imported ? 'Imported attendee' : esc(b.id || '—')}<br>${esc(b.category || '')}<br>${esc(b.name || '')} · ${esc(b.email || '')} · ${esc(b.phone || '')}</p>
         <div class="vendor-actions"><button class="btn small" data-goto-directory>Find in Vendor Directory</button></div>
       </article>`).join('') || '<div class="card empty-card">No archived records match your search.</div>'}</div>`;
     root.querySelectorAll('[data-goto-directory]').forEach(b => b.onclick = () => ctx.navigate('directory'));
