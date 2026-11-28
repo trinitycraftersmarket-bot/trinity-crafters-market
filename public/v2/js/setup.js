@@ -6,7 +6,8 @@
 // in the shared sheet system, every mutation re-fetches, and a save only
 // ever sends the fields it means to change (§5 R-7: the event-capacity
 // floor now bites only when capacity is actually reduced, server-side).
-import { api, esc, money, nice, niceShort, clock, getToken } from './api.js?v=20261126-108';
+import { api, esc, money, nice, niceShort, clock, getToken } from './api.js?v=20261128-109';
+import { standardizeArea, findVendorSpot, spotLabel } from './floorplan.js?v=20261128-109';
 
 const stamp = v => v ? new Date(v).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
 const intOr = (v, f) => { const n = parseInt(v, 10); return Number.isInteger(n) && n >= 0 ? n : f; };
@@ -518,6 +519,24 @@ export function renderArchive(ctx, root) {
     </div>
     <div id="su-arch-list"></div>`;
 
+  // §116 (Scott, Nov 28, 2026): archived cards show the booth spot the
+  // vendor was in, not just the Inside/Outside area — same floor-plan
+  // resolution §73 put on the Attendees card. Plans load lazily per
+  // event and cache for the life of the screen; a card without a plan
+  // assignment simply carries no spot chip.
+  const planCache = new Map();
+  let plansLoading = false;
+  const spotOf = b => { const f = findVendorSpot(planCache.get(String(b.event_id)) || [], [b.id, b.vendor_id]); return f ? spotLabel(f.spot) : ''; };
+  function ensurePlans(eventIds) {
+    const missing = [...new Set(eventIds.map(String))].filter(id => !planCache.has(id));
+    if (!missing.length || plansLoading) return;
+    plansLoading = true;
+    Promise.all(missing.map(id => api('floor-area-plans', undefined, { event_id: id })
+      .then(res => planCache.set(id, (res.areas || []).map(standardizeArea)))
+      .catch(() => planCache.set(id, []))))
+      .then(() => { plansLoading = false; draw(); });
+  }
+
   function draw() {
     const a = admin();
     const upcomingIds = new Set((a.events || []).map(e => String(e.id)));
@@ -529,11 +548,13 @@ export function renderArchive(ctx, root) {
     const q = archView.q.trim().toLowerCase();
     const found = rows.filter(b => (!archView.eventId || String(b.event_id) === archView.eventId)
       && (!q || [b.business, b.name, b.email, b.phone, b.category, b.date, b.location, b.space, b.status].some(v => String(v || '').toLowerCase().includes(q))));
+    ensurePlans(found.map(b => b.event_id));
     root.querySelector('#su-arch-list').innerHTML = `<div class="vendor-list">${found.map(b => `
       <article class="card vendor">
         <div class="vendor-top"><div><h3>${esc(b.business || b.name || 'Vendor')}</h3>
         <div class="contact">${esc(niceShort(b.date))} · ${esc(b.location || '')} · ${esc(b.space || '')}</div></div>
         <span class="status neutral">${esc(b.status)}</span></div>
+        ${spotOf(b) ? `<div class="chips"><span class="status neutral">📍 Spot ${esc(spotOf(b))}</span></div>` : ''}
         <p class="note"><strong>Booking ID:</strong> ${esc(b.id || '—')}<br>${esc(b.category || '')}<br>${esc(b.name || '')} · ${esc(b.email || '')} · ${esc(b.phone || '')}</p>
         <div class="vendor-actions"><button class="btn small" data-goto-directory>Find in Vendor Directory</button></div>
       </article>`).join('') || '<div class="card empty-card">No archived records match your search.</div>'}</div>`;

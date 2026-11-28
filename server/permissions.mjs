@@ -10,6 +10,7 @@ const ACTION_PERMISSION={
  'imported-attendance':'attendees',
  'checkin-reminder':'attendees',
  'eventday-noshow-all':'attendees',
+ 'vendor-warn':'attendees',
  inspection:'attendees',
  'inspection-bulk-approve':'attendees',
  'category-review-approve':'attendees',

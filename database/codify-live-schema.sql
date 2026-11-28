@@ -685,3 +685,29 @@ insert into market.categories(name, active, vendor_limit)
 --     manager-rsvp.sql), expenses tumbler columns
 --     (tumbler-expense-reconciliation.sql).
 -- ============================================================================
+
+-- ============================================================================
+-- ADDENDUM §115 (Nov 28, 2026): written vendor warnings
+-- ----------------------------------------------------------------------------
+-- The Attendees card's Pack-up warning: a permanent record on the
+-- vendor's account (vendor_id / email / phone identity keys, like
+-- market.bans), emailed to the vendor with the organizer's "why"
+-- note, and rendered on the vendor's card at every future event.
+-- The table is also lazily created by ensureVendorWarnings() in
+-- netlify/functions/api.mjs, so this block is the record, not the
+-- only path.
+create table if not exists market.vendor_warnings(
+  id uuid primary key default gen_random_uuid(),
+  vendor_id uuid,
+  email text,
+  phone text,
+  name text,
+  business text,
+  kind text not null default 'packup',
+  note text not null,
+  event_id uuid,
+  event_date date,
+  created_by text,
+  created_at timestamptz not null default now()
+);
+-- ============================================================================

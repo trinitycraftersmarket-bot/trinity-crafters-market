@@ -74,6 +74,17 @@ const money=n=>'$'+(Number(n||0)/100).toFixed(2);
 // format, matching monthly-invoices.mjs's long-date rendering.
 const nice=d=>{const ymd=marketDateOnly(d);if(!ymd)return '';const dt=new Date(ymd+'T12:00:00');return Number.isNaN(dt.getTime())?'':dt.toLocaleDateString('en-US',{month:'long',day:'numeric',year:'numeric'});};
 const marketDateLabel=d=>{const ymd=marketDateOnly(d),x=ymd?new Date(ymd+'T12:00:00Z'):new Date(NaN);return Number.isNaN(x.getTime())?'Market date':x.toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric',year:'numeric',timeZone:'America/New_York'});};
+// §115 (Scott, Nov 28, 2026): written vendor warnings (the Attendees
+// card's Pack-up warning). A warning is a permanent record on the
+// vendor's account — keyed by vendor_id / email / phone like the §42
+// bans — and the v2 Attendees card reads the admin payload's
+// vendorWarnings to show the history on every future event card.
+let vendorWarningsReady=false;
+async function ensureVendorWarnings(sql){
+ if(vendorWarningsReady)return;
+ await sql`create table if not exists market.vendor_warnings(id uuid primary key default gen_random_uuid(), vendor_id uuid, email text, phone text, name text, business text, kind text not null default 'packup', note text not null, event_id uuid, event_date date, created_by text, created_at timestamptz not null default now())`;
+ vendorWarningsReady=true;
+}
 // §43: organizer new-message alerts carry a preview, never the whole
 // message — long enough to triage from the inbox, short enough that a
 // 4,000-character thread post does not become a second copy in email.
@@ -857,7 +868,7 @@ ${description}`;
   return json(await sql`select s.*,e.date,l.name location from market.vendor_surveys s join market.events e on e.id=s.event_id join market.locations l on l.id=e.location_id order by e.date desc,s.submitted_at desc nulls last,s.business,s.vendor_name`);
  }
  if(action==='admin'){
-  await ensureApplicationAttempts(sql);await ensureWaitlistSchema(sql);await ensureHallway(sql);await ensureCoupons(sql);
+  await ensureApplicationAttempts(sql);await ensureWaitlistSchema(sql);await ensureHallway(sql);await ensureCoupons(sql);await ensureVendorWarnings(sql);
   const applicationAttempts=await sql`select aa.*,c.name category_name from market.application_attempts aa left join market.categories c on c.id=aa.category_id where aa.last_seen_at>now()-interval '45 days' and aa.status<>'completed' order by case when aa.status in ('failed','draft','submitting') then 0 else 1 end,aa.last_seen_at desc limit 250`;
   await sql`alter table market.imported_attendees add column if not exists payment_reference text, add column if not exists approval_code text, add column if not exists card_brand text, add column if not exists card_last4 text, add column if not exists payment_processor_status text, add column if not exists paid_at timestamptz, add column if not exists featured_posted_at timestamptz, add column if not exists social_products text, add column if not exists payment_recorded_at timestamptz, add column if not exists payment_recorded_by text, add column if not exists cancellation_reason text, add column if not exists cancelled_at timestamptz, add column if not exists cancelled_by text, add column if not exists setup_tables smallint`;
   await sql`alter table market.bookings add column if not exists featured_posted_at timestamptz, add column if not exists social_products text, add column if not exists cancellation_reason text, add column if not exists cancelled_at timestamptz, add column if not exists cancelled_by text, add column if not exists setup_tables smallint`;
@@ -920,7 +931,7 @@ ${description}`;
    where vi.status='paid'
      and not exists(select 1 from market.vendor_payments vp where vp.monthly_invoice_id=vi.id)
   ) p order by recorded_at desc nulls last,paid_at desc nulls last limit 500`;
-  return json({...(await publicData()),applicationAttempts,monthlyInvoices,paymentLog,importedAttendees:await sql`select * from market.imported_attendees order by created_at`,locations:await sql`select * from market.locations order by name`,allCategories:await sql`select * from market.categories order by name`,categoryLimits:await sql`select * from market.event_category_limits`,allEvents:await sql`select * from market.events order by date desc`,applications:await sql`select b.*,a.name,a.email,a.phone,a.billing_address,a.business,a.description,a.photos,a.category_id,a.exception_reason,a.referral_source,a.referral_group,a.ban_flagged,a.ban_match_reason,a.review_notes,a.user_id,a.vendor_id,a.agreements,a.regular_vendor,a.monthly_billing_amount,a.paypal_subscription_id,a.paypal_subscription_status,a.paypal_plan_id,a.coupon_code,e.date,e.start_time,e.end_time,l.name location,c.name category from market.bookings b join market.applications a on a.id=b.application_id join market.events e on e.id=b.event_id join market.locations l on l.id=e.location_id join market.categories c on c.id=a.category_id order by a.created_at desc`,coupons:await sql`select * from market.coupons order by created_at`,bans:await sql`select * from market.bans order by created_at desc`,expenses:await sql`select x.*,e.date event_date from market.expenses x left join market.events e on e.id=x.event_id order by x.expense_date desc,x.created_at desc`,settings:await sql`select * from market.settings`,mail:await sql`select id,recipient,subject,error,sent_at from market.outbox order by created_at desc limit 25`,waitlistOffers:await sql`select * from market.waitlist_offers order by created_at desc limit 500`,integrations:{mail:!!(process.env.RESEND_API_KEY&&process.env.MAIL_FROM),calendar:!!(process.env.GOOGLE_REFRESH_TOKEN&&process.env.GOOGLE_CLIENT_ID&&process.env.GOOGLE_CLIENT_SECRET),ai:!!process.env.OPENAI_API_KEY,paypal:!!(process.env.PAYPAL_CLIENT_ID&&process.env.PAYPAL_CLIENT_SECRET)}});
+  return json({...(await publicData()),applicationAttempts,monthlyInvoices,paymentLog,importedAttendees:await sql`select * from market.imported_attendees order by created_at`,locations:await sql`select * from market.locations order by name`,allCategories:await sql`select * from market.categories order by name`,categoryLimits:await sql`select * from market.event_category_limits`,allEvents:await sql`select * from market.events order by date desc`,applications:await sql`select b.*,a.name,a.email,a.phone,a.billing_address,a.business,a.description,a.photos,a.category_id,a.exception_reason,a.referral_source,a.referral_group,a.ban_flagged,a.ban_match_reason,a.review_notes,a.user_id,a.vendor_id,a.agreements,a.regular_vendor,a.monthly_billing_amount,a.paypal_subscription_id,a.paypal_subscription_status,a.paypal_plan_id,a.coupon_code,e.date,e.start_time,e.end_time,l.name location,c.name category from market.bookings b join market.applications a on a.id=b.application_id join market.events e on e.id=b.event_id join market.locations l on l.id=e.location_id join market.categories c on c.id=a.category_id order by a.created_at desc`,coupons:await sql`select * from market.coupons order by created_at`,bans:await sql`select * from market.bans order by created_at desc`,vendorWarnings:await sql`select * from market.vendor_warnings order by created_at desc`,expenses:await sql`select x.*,e.date event_date from market.expenses x left join market.events e on e.id=x.event_id order by x.expense_date desc,x.created_at desc`,settings:await sql`select * from market.settings`,mail:await sql`select id,recipient,subject,error,sent_at from market.outbox order by created_at desc limit 25`,waitlistOffers:await sql`select * from market.waitlist_offers order by created_at desc limit 500`,integrations:{mail:!!(process.env.RESEND_API_KEY&&process.env.MAIL_FROM),calendar:!!(process.env.GOOGLE_REFRESH_TOKEN&&process.env.GOOGLE_CLIENT_ID&&process.env.GOOGLE_CLIENT_SECRET),ai:!!process.env.OPENAI_API_KEY,paypal:!!(process.env.PAYPAL_CLIENT_ID&&process.env.PAYPAL_CLIENT_SECRET)}});
  }
  if(action==='photo'){const path=url.searchParams.get('path');const [owner]=await sql`select id from market.applications where photos @> ${sql.json([path])}::jsonb limit 1`;if(!owner)return json({error:'Photo not found'},404);const {data,error}=await supa().storage.from('vendor-photos').createSignedUrl(path,120);if(error)throw Error('Could not open photo.');return json({url:data.signedUrl});}
  if(req.method!=='POST')return json({error:'Method not allowed'},405);
@@ -1732,6 +1743,101 @@ trinitycraftersmarket@gmail.com`;
   });
   await flushMail();
   return json({ok:true,count:regular.length+imported.length,emailed});
+ }
+ if(action==='vendor-warn'&&req.method==='POST'){
+ // §115 (Scott, Nov 28, 2026): the Attendees card's Pack-up warning.
+ // Records a written warning on the vendor's account (permanent —
+ // it renders on their card at every future event, with the
+ // organizer's "why" note) AND emails the vendor Scott's official
+ // warning letter, greeted by name. A vendor with no usable email
+ // still gets the record; the result reports emailed:false.
+ await ensureVendorWarnings(sql);
+ const imported=p.imported===true||p.imported==='1';
+ const note=required(String(p.note||''),'the warning details',2000);
+ let v;
+ if(imported){
+  [v]=await sql`select i.id,i.event_id,i.vendor_id,i.name,i.business,i.email,i.phone,e.date,e.title,l.name location,l.market_name from market.imported_attendees i join market.events e on e.id=i.event_id join market.locations l on l.id=e.location_id where i.id=${p.id} and not coalesce(i.cancelled,false)`;
+ }else{
+  [v]=await sql`select b.id,b.event_id,a.vendor_id,a.name,a.business,a.email,a.phone,e.date,e.title,l.name location,l.market_name from market.bookings b join market.applications a on a.id=b.application_id join market.events e on e.id=b.event_id join market.locations l on l.id=e.location_id where b.id=${p.id} and b.status in ('approved','held','paid')`;
+ }
+ if(!v)throw Error('Vendor booking not found.');
+ const email=String(v.email||'').replace(/,+\s*$/,'').trim();
+ const validEmail=/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+ const day=marketDateLabel(v.date),market=v.market_name||v.title||'Trinity Crafters Market';
+ let warning;
+ await sql.begin(async tx=>{
+  [warning]=await tx`insert into market.vendor_warnings(vendor_id,email,phone,name,business,kind,note,event_id,event_date,created_by) values(${v.vendor_id||null},${email.toLowerCase()||null},${normalizePhone(v.phone)||null},${v.name||null},${v.business||null},'packup',${note},${v.event_id},${marketDateOnly(v.date)||null},${u.email}) returning id`;
+  if(validEmail)await queue(tx,email,'Written warning — '+market,`Dear ${v.name||'Vendor'},
+
+We have recently observed vendors beginning to pack up, dismantle their displays, and leave the market before the event's scheduled closing time. This email serves as an official warning regarding this violation of vendor event rules.
+
+All vendors are expected to remain fully set up, open, and ready to serve customers for the entire duration of the event, regardless of sales volume.
+
+We understand that not every event will produce the sales numbers you hoped for. Some markets are busier than others, and sales can fluctuate throughout the day. However, packing up early creates several problems that affect not only your business but the entire event:
+
+- It negatively impacts the customer experience. Customers may arrive later in the day expecting to shop and find vendors packing up or gone.
+- It makes the market look like it is closing prematurely. Early breakdown creates the appearance that the event is over, discouraging shoppers from staying or continuing to browse.
+- It affects other vendors. When vendors begin packing up early, it creates a domino effect, disrupts neighboring booths, and can encourage others to do the same.
+- It undermines the event as a whole. We promote the market with specific operating hours. Vendors leaving early compromises our commitment to shoppers, our venue, and the other vendors who honor those hours.
+- It hurts future events. Consistency, professionalism, and a full market are what help build repeat customers and make future markets successful.
+
+We invest time, effort, and resources into promoting these events and bringing shoppers through the doors. Vendor participation is a commitment to the entire event, not simply to the hours when sales are strongest.
+
+Effective immediately, any vendor caught packing up or departing before the official closing time will receive a formal warning. Any additional infraction will result in permanent removal from participation in all future events, with no exceptions.
+
+We want every vendor to be successful, and we understand the frustration of a slow sales day. However, early breakdown is not an acceptable solution and will not be tolerated.
+
+Thank you for respecting the rules, your fellow vendors, our shoppers, and the time and effort that goes into making these markets successful.
+
+Trinity Crafters Market Management`);
+  await audit(tx,u,'vendor warning',{id:warning.id,source:imported?'imported':'booking',record_id:v.id,event_id:v.event_id,email:validEmail?email:null,emailed:validEmail});
+ });
+ await flushMail();
+ return json({ok:true,emailed:validEmail,warning_id:warning.id});
+ }
+ if(action==='ban-vendor'&&req.method==='POST'){
+ // §115 (Scott, Nov 28, 2026): ban from the Attendees card. Unlike
+ // the silent §42 'ban' action (Applications screen — never emails,
+ // reason private), THIS flow is the one Scott asked for on the
+ // event-day card: the reason he writes goes IN the email, every
+ // booking the vendor holds on a future date is cancelled and its
+ // space released to the waitlist, and NO refunds are issued for
+ // the cancelled bookings (payments are nonrefundable). The ban
+ // itself is the same market.bans record §42 enforces everywhere;
+ // lifting it is the existing 'ban' toggle (active:false), which
+ // never restores the cancelled bookings.
+ const imported=p.imported===true||p.imported==='1';
+ const reason=required(String(p.reason||''),'the ban reason',2000);
+ let v;
+ if(imported){
+  [v]=await sql`select i.id,i.event_id,i.vendor_id,null::uuid user_id,i.name,i.business,i.email,i.phone,e.date from market.imported_attendees i join market.events e on e.id=i.event_id where i.id=${p.id} and not coalesce(i.cancelled,false)`;
+ }else{
+  [v]=await sql`select b.id,b.event_id,a.vendor_id,a.user_id,a.name,a.business,a.email,a.phone,e.date from market.bookings b join market.applications a on a.id=b.application_id join market.events e on e.id=b.event_id where b.id=${p.id} and b.status in ('approved','held','paid')`;
+ }
+ if(!v)throw Error('Vendor booking not found.');
+ const email=String(v.email||'').replace(/,+\s*$/,'').trim();
+ const validEmail=/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+ const emailKey=email.toLowerCase(),phoneKey=normalizePhone(v.phone);
+ let outcome;
+ await sql.begin(async tx=>{
+  await tx`select pg_advisory_xact_lock(708821)`;
+  const existing=await tx`select id from market.bans where active and (user_id=${v.user_id||null} or email=${emailKey||null} or phone=${phoneKey||null})`;
+  if(existing.length)throw Error('This vendor is already banned.');
+  const [ban]=await tx`insert into market.bans(user_id,name,email,phone,reason) values(${v.user_id||null},${v.name},${emailKey||null},${phoneKey||null},${reason}) returning id`;
+  const bookings=await tx`select b.id,b.event_id,b.space from market.bookings b join market.applications a on a.id=b.application_id join market.events e on e.id=b.event_id where e.date>current_date and b.status in ('approved','held','paid') and ((${v.vendor_id} is not null and a.vendor_id=${v.vendor_id}) or (${v.user_id} is not null and a.user_id=${v.user_id}) or lower(trim(both ' ,' from a.email))=${emailKey})`;
+  for(const b of bookings)await tx`update market.bookings set status='cancelled',cancellation_reason='Vendor banned',cancelled_at=now(),cancelled_by=${u.email} where id=${b.id}`;
+  const imps=await tx`select i.id,i.event_id,i.space from market.imported_attendees i join market.events e on e.id=i.event_id where e.date>current_date and not coalesce(i.cancelled,false) and ((${v.vendor_id} is not null and i.vendor_id=${v.vendor_id}) or lower(trim(both ' ,' from i.email))=${emailKey})`;
+  for(const i of imps)await tx`update market.imported_attendees set cancelled=true,cancellation_reason='Vendor banned',cancelled_at=now(),cancelled_by=${u.email} where id=${i.id}`;
+  const freed=new Map();
+  for(const r of [...bookings,...imps]){const k=String(r.event_id);if(!freed.has(k))freed.set(k,new Set());const sp=String(r.space||'').trim().toLowerCase();if(sp)freed.get(k).add(sp);}
+  for(const [eventId,spaces] of freed)for(const sp of spaces)await scanWaitlist(tx,eventId,{space:sp,actor:u});
+  const cancelledCount=bookings.length+imps.length;
+  if(validEmail)await queue(tx,email,'You are banned from Trinity Crafters Market',`Hi ${v.name||'Vendor'},\n\nYou have been banned from vending at Trinity Crafters Market and Lutz Crafter's Market, effective immediately.\n\nReason: ${reason}\n\n${cancelledCount?`All ${cancelledCount} of your future booking${cancelledCount===1?' has':'s have'} been cancelled and the spaces released. No refunds will be issued for cancelled future bookings — vendor payments are nonrefundable.\n\n`:''}If you believe this ban was issued in error, please call or text Scott at 727-326-3958.\n\nTrinity Crafters Market\ntrinitycraftersmarket@gmail.com`);
+  await audit(tx,u,'ban vendor (attendees)',{ban_id:ban.id,source:imported?'imported':'booking',record_id:v.id,event_id:v.event_id,cancelled_bookings:bookings.length,cancelled_imported:imps.length,emailed:validEmail});
+  outcome={cancelled:cancelledCount,emailed:validEmail};
+ });
+ await flushMail();
+ return json({ok:true,...outcome});
  }
  if(action==='ban'){
  // §42: banning is SILENT — this action never emails the vendor, on
