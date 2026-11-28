@@ -5,9 +5,10 @@
 // that fresh data. This screen never edits a local copy of a row, so what
 // it shows is always what the server has — and it survives a reload,
 // because a reload does the same fetch.
-import { api, esc, money, nice, clock, marketName, isToday } from './api.js?v=20261128-111';
-import { attendeeRows, eventStats } from './data.js?v=20261128-111';
-import { renderSavedFloorPlan } from './floorplan.js?v=20261128-111';
+import { api, esc, money, nice, clock, marketName, isToday } from './api.js?v=20261128-112';
+import { attendeeRows, eventStats } from './data.js?v=20261128-112';
+import { renderSavedFloorPlan } from './floorplan.js?v=20261128-112';
+import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261128-112';
 
 const INSP_LABEL = { not_inspected: 'Inspection: Pending', approved: 'Inspection: Approved', needs_correction: 'Needs correction', refused: 'Inspection: Refused' };
 const INSP_CLASS = { not_inspected: 'warn', approved: 'ok', needs_correction: 'bad', refused: 'bad' };
@@ -35,9 +36,12 @@ function rowMatches(r) {
   return true;
 }
 
-function cardHtml(r) {
+function cardHtml(r, admin) {
   const insp = r.inspection_status;
   const approved = insp === 'approved';
+  // §119 (Scott, Nov 28, 2026): every vendor card, everywhere — the
+  // Event Day card carries the banned/warnings chips too.
+  const warns = warningsFor(admin, r), ban = banFor(admin, r);
   return `<article class="card vendor" data-row="${esc(r.id)}">
     <div class="vendor-top">
       <div><h3>${esc(r.business || r.name || 'Vendor')}</h3>
@@ -48,6 +52,8 @@ function cardHtml(r) {
       <span class="status ${INSP_CLASS[insp]}">${INSP_LABEL[insp]}</span>
       ${payChip(r)}
       ${attendanceChip(r)}
+      ${ban ? '<span class="status bad">🚫 Banned</span>' : ''}
+      ${warns.length ? `<span class="status bad">⚠️ ${warns.length} warning${warns.length > 1 ? 's' : ''} on account</span>` : ''}
       ${r.setup_checkin_at ? `<span class="status neutral">Online check-in ✓${r.setup_arrival_time ? ' · arrives ' + esc(clock(r.setup_arrival_time)) : ''}</span>` : ''}
       ${r.setup_tables ? `<span class="status neutral">Tables: ${esc(r.setup_tables)}</span>` : ''}
     </div>
@@ -111,7 +117,7 @@ export function renderEventDay(ctx, root, params = {}) {
     }
     const rows = attendeeRows(fresh, event.id).filter(rowMatches);
     const list = root.querySelector('#v2-vendor-list');
-    if (list) list.innerHTML = rows.map(cardHtml).join('') || `<div class="card empty-card">${stats.vendors ? 'No vendors match this search or filter.' : 'No attendees for this date yet.'}</div>`;
+    if (list) list.innerHTML = rows.map(r => cardHtml(r, fresh)).join('') || `<div class="card empty-card">${stats.vendors ? 'No vendors match this search or filter.' : 'No attendees for this date yet.'}</div>`;
     bindCards();
   };
 
@@ -181,6 +187,10 @@ export function renderEventDay(ctx, root, params = {}) {
 
   const moreSheet = row => {
     const insp = row.inspection_status;
+    // §119: the Event Day More sheet carries the discipline rows and
+    // the warning history too (shared discipline.js sheets).
+    const warns = warningsFor(ctx.state.admin, row), ban = banFor(ctx.state.admin, row);
+    const discRefresh = async () => { await ctx.refreshAdmin(); draw(); };
     ctx.openSheet(`
       <h3 class="sheet-title">${esc(row.business || row.name || 'Vendor')}</h3>
       <p class="note">${esc(row.name || '')}${row.category ? ' · ' + esc(row.category) : ''} · ${row.spaceNorm === 'outdoor' ? 'Outside' : row.spaceNorm === 'hallway' ? 'Hallway' : 'Inside'}</p>
@@ -191,9 +201,17 @@ export function renderEventDay(ctx, root, params = {}) {
         ${insp !== 'not_inspected' ? `<button class="menu-item" data-more-act="reset"><span><b>Reset inspection</b><span>Back to pending</span></span><span class="chev">›</span></button>` : ''}
         ${row.attendance !== 'no_show' ? `<button class="menu-item" data-more-act="no_show"><span><b>Mark no show</b><span>Vendor did not arrive</span></span><span class="chev">›</span></button>` : ''}
         ${row.attendance !== 'not_marked' ? `<button class="menu-item" data-more-act="clear"><span><b>Clear attendance</b><span>Neither checked in nor no show</span></span><span class="chev">›</span></button>` : ''}
-      </div>`);
+        <button class="menu-item" data-more-act="warn"><span><b>Pack-up warning</b><span>Emails a written warning — stays on their account</span></span><span class="chev">›</span></button>
+        ${ban
+          ? `<button class="menu-item" data-more-act="unban"><span><b>Unban vendor</b><span>Lifts the ban — cancelled bookings are not restored</span></span><span class="chev">›</span></button>`
+          : `<button class="menu-item" data-more-act="ban"><span><b>Ban vendor</b><span>Emails the ban, cancels future bookings, no refunds</span></span><span class="chev">›</span></button>`}
+      </div>
+      ${warningsHistoryHtml(warns)}`);
     ctx.sheetEl.querySelectorAll('[data-more-act]').forEach(b => b.onclick = () => {
       const act = b.dataset.moreAct;
+      if (act === 'warn') { warnSheet(ctx, row, { subtitle: nice(event.date), refresh: discRefresh }); return; }
+      if (act === 'ban') { banSheet(ctx, row, { refresh: discRefresh }); return; }
+      if (act === 'unban') { unbanSheet(ctx, row, ban, { refresh: discRefresh }); return; }
       ctx.closeSheet();
       if (act === 'approve') setInspection(row, 'approved', '');
       else if (act === 'reset') setInspection(row, 'not_inspected', '');

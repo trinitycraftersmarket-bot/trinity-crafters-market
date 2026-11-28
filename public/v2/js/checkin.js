@@ -6,7 +6,8 @@
 // emails the vendor), same arrival slots (8:15 / 8:30 / 8:45 / 9:00 AM),
 // same 24-hour close. The vendor side of check-in already lives in the
 // v2 vendor portal (vendor.js); this is the organizer side.
-import { esc, getToken, nice } from './api.js?v=20261128-111';
+import { esc, getToken, nice } from './api.js?v=20261128-112';
+import { warningsFor, banFor, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261128-112';
 
 const timeLabel = t => ({ '08:15': '8:15 AM', '08:30': '8:30 AM', '08:45': '8:45 AM', '09:00': '9:00 AM' }[String(t || '').slice(0, 5)] || 'Not selected');
 
@@ -79,6 +80,13 @@ export function renderCheckin(ctx, root) {
     if (!rows.some(r => String(r.event_id) === eventId)) eventId = rows.length ? String(rows[0].event_id) : '';
     draw();
   };
+
+  // §119 (Scott, Nov 28, 2026): every vendor card, everywhere — the
+  // Online Check-In card carries the warning/ban buttons and chips
+  // too. Setup-checkin rows key on record_id + source, which map
+  // straight onto the discipline sheets' record shape.
+  const discRow = r => ({ id: r.record_id, imported: r.source !== 'booking', business: r.business, name: r.name, email: r.email, phone: r.phone || '' });
+  const discRefresh = async () => { await ctx.refreshAdmin(); await load(); };
 
   function remindSheet(r, btn) {
     ctx.openSheet(`
@@ -171,6 +179,8 @@ export function renderCheckin(ctx, root) {
           </div>
           ${r.setup_checkin_at ? `<p class="note">Submitted ${esc(new Date(r.setup_checkin_at).toLocaleString('en-US', { timeZone: 'America/New_York' }))}</p>` : ''}
           ${r.setup_tables ? `<p class="note">Bringing <strong>${esc(r.setup_tables)} table${Number(r.setup_tables) === 1 ? '' : 's'}</strong></p>` : ''}
+          ${(() => { const w = warningsFor(ctx.state.admin, r), bn = banFor(ctx.state.admin, r); return bn || w.length ? `<div class="chips">${bn ? '<span class="status bad">🚫 Banned</span>' : ''}${w.length ? `<span class="status bad">⚠️ ${w.length} warning${w.length > 1 ? 's' : ''} on account</span>` : ''}</div>` : ''; })()}
+          ${r.record_id ? `<div class="vendor-actions"><button class="btn small" data-disc-warn="${esc(r.record_id)}">Pack-up warning</button>${banFor(ctx.state.admin, r) ? `<button class="btn small" data-disc-unban="${esc(r.record_id)}">Unban vendor</button>` : `<button class="btn small" data-disc-ban="${esc(r.record_id)}">Ban vendor</button>`}</div>` : ''}
           ${r.email ? `<div class="vendor-actions">${!r.setup_arrival_time && r.checkin_open ? `<button class="btn small" data-remind="${esc(r.record_id)}">Send Check-In Reminder</button>` : ''}<button class="btn small" data-resend-setup="${esc(r.record_id)}" data-source="${esc(r.source || 'booking')}">↻ Resend setup email</button></div>` : ''}
         </article>`).join('') || '<div class="card empty-card">No vendors for this date.</div>'}
       </div>
@@ -194,6 +204,18 @@ export function renderCheckin(ctx, root) {
     slot.querySelectorAll('[data-remind]').forEach(btn => btn.onclick = () => {
       const r = selected.find(x => String(x.record_id) === btn.dataset.remind);
       if (r) remindSheet(r, btn);
+    });
+    slot.querySelectorAll('[data-disc-warn]').forEach(btn => btn.onclick = () => {
+      const r = selected.find(x => String(x.record_id) === btn.dataset.discWarn);
+      if (r) warnSheet(ctx, discRow(r), { refresh: discRefresh });
+    });
+    slot.querySelectorAll('[data-disc-ban]').forEach(btn => btn.onclick = () => {
+      const r = selected.find(x => String(x.record_id) === btn.dataset.discBan);
+      if (r) banSheet(ctx, discRow(r), { refresh: discRefresh });
+    });
+    slot.querySelectorAll('[data-disc-unban]').forEach(btn => btn.onclick = () => {
+      const r = selected.find(x => String(x.record_id) === btn.dataset.discUnban);
+      if (r) unbanSheet(ctx, discRow(r), banFor(ctx.state.admin, r), { refresh: discRefresh });
     });
     slot.querySelectorAll('[data-resend-setup]').forEach(btn => btn.onclick = async () => {
       const r = selected.find(x => String(x.record_id) === btn.dataset.resendSetup);

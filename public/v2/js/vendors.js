@@ -5,7 +5,8 @@
 // profile, market dates and recorded payments). Writes go through
 // vendor-profile organizer-save / vendor-save / vendor-payment /
 // vendor-receipt, then the list is re-fetched and re-rendered (§1 rule 1).
-import { api, fn, esc, money, nice } from './api.js?v=20261128-111';
+import { api, fn, esc, money, nice } from './api.js?v=20261128-112';
+import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261128-112';
 
 let rows = null;          // vendor-list payload for this screen session
 let creditSources = null; // vendor-credit admin-sources: paid records a credit can be issued from
@@ -126,6 +127,35 @@ export function renderVendors(ctx, root) {
     const pref = p.space_preference === 'indoor' ? 'Indoor' : p.space_preference === 'outdoor' ? 'Outdoor' : p.space_preference === 'none' ? 'No preference' : 'Not set';
     return `<p class="note"><strong>Saved profile</strong> · Space preference: ${esc(pref)}<br>Website: ${esc(p.website || '—')} · Social: ${esc(p.social_links || '—')}<br>Pre-fills as: ${esc(p.business || v.business || '—')} · ${esc(p.phone || v.phone || '—')}${p.description ? '<br>' + esc(p.description) : ''}</p>`;
   }
+  // §119 (Scott, Nov 28, 2026): "every card, everywhere" — the
+  // directory profile carries the vendor's warning/ban area too:
+  // status chips, the ban reason, the warning history with the why,
+  // and the Pack-up warning / Ban / Unban buttons (discipline.js).
+  // The sheets act on a real record: the vendor's most recent booking
+  // for application vendors, their imported record for PDF vendors.
+  const discRowFor = v => {
+    if (v.source === 'application') {
+      const latest = (v.dates || [])[0];
+      return latest ? { ...v, id: latest.id, imported: false } : null;
+    }
+    return { ...v, imported: true };
+  };
+  const discRefresh = async () => { await ctx.refreshAdmin(); await refresh(); };
+  function disciplineHtml(v) {
+    const warns = warningsFor(ctx.state.admin, v), ban = banFor(ctx.state.admin, v);
+    const row = discRowFor(v);
+    return `<div class="disc-area">
+      ${ban || warns.length ? `<div class="chips">${ban ? '<span class="status bad">🚫 Banned</span>' : ''}${warns.length ? `<span class="status bad">⚠️ ${warns.length} warning${warns.length > 1 ? 's' : ''} on account</span>` : ''}</div>` : ''}
+      ${ban ? `<p class="note"><strong>Ban reason:</strong> ${esc(ban.reason || '—')}</p>` : ''}
+      ${warningsHistoryHtml(warns)}
+      ${row ? `<div class="vendor-actions">
+        <button class="btn small" data-disc="warn" data-id="${esc(v.id)}">Pack-up warning</button>
+        ${ban
+          ? `<button class="btn small" data-disc="unban" data-id="${esc(v.id)}">Unban vendor</button>`
+          : `<button class="btn small" data-disc="ban" data-id="${esc(v.id)}">Ban vendor</button>`}
+      </div>` : ''}
+    </div>`;
+  }
   function cardHtml(v) {
     const paid = (v.dates || []).filter(x => x.status === 'paid');
     const email = String(v.email || '').replace(/,+\s*$/, '').trim();
@@ -137,6 +167,7 @@ export function renderVendors(ctx, root) {
       </div>
       <p class="note"><strong>${v.shows || 0}</strong> paid shows · <strong>${money(v.booking_spend || 0)}</strong> recorded booking spend · <strong>${money(v.recorded_payments || 0)}</strong> in recorded payments${v.category ? `<br><strong>Category:</strong> ${esc(v.category)}` : ''}</p>
       ${profileSummary(v)}
+      ${disciplineHtml(v)}
       <details class="vdetails">
         <summary>Full history — ${paid.length} paid date${paid.length === 1 ? '' : 's'}, ${(v.payments || []).length} recorded payment${(v.payments || []).length === 1 ? '' : 's'}</summary>
         ${v.billing_address ? `<p class="note"><strong>Billing address:</strong> ${esc(v.billing_address)}</p>` : ''}
@@ -344,6 +375,14 @@ export function renderVendors(ctx, root) {
       else if (btn.dataset.act === 'edit') editSheet(v);
       else if (btn.dataset.act === 'pay') paySheet(v);
       else if (btn.dataset.act === 'statement') mutate(() => api('vendor-statement-email', { application_id: v.id, source: v.source, year }), year + ' statement emailed to vendor and organizer copy sent.');
+    });
+    listEl.querySelectorAll('[data-disc]').forEach(btn => btn.onclick = () => {
+      const v = findVendor(btn.dataset.id);
+      const row = v && discRowFor(v);
+      if (!row) { ctx.toast('That vendor is no longer in the list — reloading.', true); refresh().catch(e => ctx.toast(e.message, true)); return; }
+      if (btn.dataset.disc === 'warn') warnSheet(ctx, row, { refresh: discRefresh });
+      else if (btn.dataset.disc === 'ban') banSheet(ctx, row, { refresh: discRefresh });
+      else if (btn.dataset.disc === 'unban') unbanSheet(ctx, row, banFor(ctx.state.admin, v), { refresh: discRefresh });
     });
     listEl.querySelectorAll('[data-receipt]').forEach(btn => btn.onclick = () =>
       mutate(() => api('vendor-receipt', { payment_id: btn.dataset.receipt }), 'Receipt emailed to vendor and organizer copy sent.'));
