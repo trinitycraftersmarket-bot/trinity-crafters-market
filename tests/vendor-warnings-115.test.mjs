@@ -1,16 +1,19 @@
 // §115 (Scott, Nov 28, 2026): the Attendees card gains a Pack-up
 // warning and a Ban vendor button. The warning emails the vendor
-// with the organizer's "why" note AND records it permanently on the
-// vendor's account, where it renders on their card at every future
-// event. The card ban (unlike the silent §42 Applications ban)
-// emails the vendor the reason, cancels all future bookings with
-// NO refunds, and can be lifted again (unban) in case of error —
-// lifting never restores the cancelled bookings.
+// Scott's official warning letter AND records it — with the
+// organizer's "why" note — permanently on the vendor's account,
+// where it renders on their card at every future event. The card
+// ban (unlike the silent §42 Applications ban) emails the vendor
+// the reason, cancels all future bookings with NO refunds, and can
+// be lifted again (unban) in case of error — lifting never restores
+// the cancelled bookings. §118 moved the sheets into the shared
+// discipline.js so every vendor card can carry them.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 const att = readFileSync(new URL('../public/v2/js/attendees.js', import.meta.url), 'utf8');
+const disc = readFileSync(new URL('../public/v2/js/discipline.js', import.meta.url), 'utf8');
 const api = readFileSync(new URL('../netlify/functions/api.mjs', import.meta.url), 'utf8');
 const perm = readFileSync(new URL('../server/permissions.mjs', import.meta.url), 'utf8');
 const codify = readFileSync(new URL('../database/codify-live-schema.sql', import.meta.url), 'utf8');
@@ -22,13 +25,13 @@ test('§115: the More sheet offers pack-up warning, ban and unban', () => {
   assert.ok(att.includes('<b>Ban vendor</b>'), 'ban row is labelled');
   assert.ok(att.includes('data-more="unban"'), 'unban row exists when a ban is active');
   assert.ok(att.includes('<b>Unban vendor</b>'), 'unban row is labelled');
-  assert.ok(att.includes("api('vendor-warn'"), 'warn posts to vendor-warn');
-  assert.ok(att.includes("api('ban-vendor'"), 'ban posts to ban-vendor');
-  assert.ok(att.includes("api('ban', { id: ban.id, active: false })"), 'unban reuses the §42 ban toggle');
+  assert.ok(disc.includes("api('vendor-warn'"), 'warn posts to vendor-warn');
+  assert.ok(disc.includes("api('ban-vendor'"), 'ban posts to ban-vendor');
+  assert.ok(disc.includes("api('ban', { id: ban.id, active: false })"), 'unban reuses the §42 ban toggle');
 });
 
 test('§115: the ban sheet takes a reason and states the no-refund rule', () => {
-  const sheet = att.slice(att.indexOf('function banSheet'), att.indexOf('function unbanSheet'));
+  const sheet = disc.slice(disc.indexOf('export function banSheet'), disc.indexOf('export function unbanSheet'));
   assert.ok(sheet.includes('Reason (included in the email to the vendor)'), 'the reason box says it goes in the email');
   assert.ok(sheet.includes('name="reason"'), 'reason field exists');
   assert.ok(sheet.includes('required'), 'reason is required');
@@ -37,7 +40,7 @@ test('§115: the ban sheet takes a reason and states the no-refund rule', () => 
 });
 
 test('§115: the warning sheet takes a why note, prefilled for pack-up', () => {
-  const sheet = att.slice(att.indexOf('function warnSheet'), att.indexOf('function banSheet'));
+  const sheet = disc.slice(disc.indexOf('export function warnSheet'), disc.indexOf('export function banSheet'));
   assert.ok(sheet.includes('name="note"'), 'note field exists');
   assert.ok(sheet.includes('Packed up and left before the market ended.'), 'note is prefilled with the pack-up why');
   assert.ok(sheet.includes('stays on their account'), 'sheet says the warning persists');
@@ -46,7 +49,7 @@ test('§115: the warning sheet takes a why note, prefilled for pack-up', () => {
 test('§115: warnings and bans render on the vendor card and in the More sheet', () => {
   assert.ok(att.includes('warningsFor'), 'rows resolve their warnings');
   assert.ok(att.includes('banFor'), 'rows resolve their active ban');
-  assert.ok(att.includes('vendorWarnings'), 'the card reads the admin payload warnings');
+  assert.ok(disc.includes('vendorWarnings'), 'matching reads the admin payload warnings');
   assert.ok(att.includes('warning${warns.length > 1'), 'the chip counts warnings');
   assert.ok(att.includes('on account</span>'), 'the chip says the warnings are on the account');
   assert.ok(att.includes('🚫 Banned</span>'), 'a banned vendor is badged on the card');

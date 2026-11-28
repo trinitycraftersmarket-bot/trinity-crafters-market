@@ -6,9 +6,10 @@
 // in the shared sheet system, every mutation re-fetches, and a save only
 // ever sends the fields it means to change (§5 R-7: the event-capacity
 // floor now bites only when capacity is actually reduced, server-side).
-import { api, esc, money, nice, niceShort, clock, getToken } from './api.js?v=20261128-110';
-import { standardizeArea, findVendorSpot, spotLabel } from './floorplan.js?v=20261128-110';
-import { vendorIdentityKey, normalizeSpace } from './data.js?v=20261128-110';
+import { api, esc, money, nice, niceShort, clock, getToken } from './api.js?v=20261128-111';
+import { standardizeArea, findVendorSpot, spotLabel } from './floorplan.js?v=20261128-111';
+import { vendorIdentityKey, normalizeSpace } from './data.js?v=20261128-111';
+import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261128-111';
 
 const stamp = v => v ? new Date(v).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
 const intOr = (v, f) => { const n = parseInt(v, 10); return Number.isInteger(n) && n >= 0 ? n : f; };
@@ -528,6 +529,34 @@ export function renderArchive(ctx, root) {
   const planCache = new Map();
   let plansLoading = false;
   const spotOf = b => { const f = findVendorSpot(planCache.get(String(b.event_id)) || [], [b.id, b.vendor_id]); return f ? spotLabel(f.spot) : ''; };
+
+  // §118 (Scott, Nov 28, 2026): "Add both buttons we just did to those
+  // cards, I did say every vendor card" — the Archived Events cards
+  // carry the same Pack-up warning / Ban vendor / Unban actions as the
+  // Attendees card (shared sheets in discipline.js), behind the same
+  // More sheet with the warning history, plus the banned/warnings
+  // chips on the card face.
+  const discRefresh = async () => { await ctx.refreshAdmin(); draw(); };
+  function disciplineSheet(b) {
+    const a = admin();
+    const warns = warningsFor(a, b), ban = banFor(a, b);
+    ctx.openSheet(`
+      <h3 class="sheet-title">${esc(b.business || b.name || 'Vendor')}</h3>
+      <p class="note">${esc(niceShort(b.date))} · ${esc(b.location || '')} · ${esc(b.category || '')}</p>
+      <div class="sheet-menu">
+        <button class="menu-item" data-arch-disc="warn"><span><b>Pack-up warning</b><span>Emails a written warning — stays on their account</span></span><span class="chev">›</span></button>
+        ${ban
+          ? `<button class="menu-item" data-arch-disc="unban"><span><b>Unban vendor</b><span>Lifts the ban — cancelled bookings are not restored</span></span><span class="chev">›</span></button>`
+          : `<button class="menu-item" data-arch-disc="ban"><span><b>Ban vendor</b><span>Emails the ban, cancels future bookings, no refunds</span></span><span class="chev">›</span></button>`}
+      </div>
+      ${warningsHistoryHtml(warns)}`);
+    ctx.sheetEl.querySelectorAll('[data-arch-disc]').forEach(btn => btn.onclick = () => {
+      const act = btn.dataset.archDisc;
+      if (act === 'warn') warnSheet(ctx, b, { subtitle: niceShort(b.date), refresh: discRefresh });
+      else if (act === 'ban') banSheet(ctx, b, { refresh: discRefresh });
+      else if (act === 'unban') unbanSheet(ctx, b, ban, { refresh: discRefresh });
+    });
+  }
   function ensurePlans(eventIds) {
     const missing = [...new Set(eventIds.map(String))].filter(id => !planCache.has(id));
     if (!missing.length || plansLoading) return;
@@ -570,11 +599,16 @@ export function renderArchive(ctx, root) {
         <div class="vendor-top"><div><h3>${esc(b.business || b.name || 'Vendor')}</h3>
         <div class="contact">${esc(niceShort(b.date))} · ${esc(b.location || '')} · ${esc(b.space || '')}</div></div>
         <span class="status neutral">${esc(b.status)}</span></div>
+        ${(() => { const w = warningsFor(a, b), bn = banFor(a, b); return bn || w.length ? `<div class="chips">${bn ? '<span class="status bad">🚫 Banned</span>' : ''}${w.length ? `<span class="status bad">⚠️ ${w.length} warning${w.length > 1 ? 's' : ''} on account</span>` : ''}</div>` : ''; })()}
         ${spotOf(b) ? `<div class="chips"><span class="status neutral">📍 Spot ${esc(spotOf(b))}</span></div>` : ''}
         <p class="note"><strong>${b.imported ? 'Record:' : 'Booking ID:'}</strong> ${b.imported ? 'Imported attendee' : esc(b.id || '—')}<br>${esc(b.category || '')}<br>${esc(b.name || '')} · ${esc(b.email || '')} · ${esc(b.phone || '')}</p>
-        <div class="vendor-actions"><button class="btn small" data-goto-directory>Find in Vendor Directory</button></div>
+        <div class="vendor-actions"><button class="btn small" data-goto-directory>Find in Vendor Directory</button><button class="btn small" data-arch-more="${esc(b.id)}" data-arch-imp="${b.imported ? '1' : '0'}">More ⋯</button></div>
       </article>`).join('') || '<div class="card empty-card">No archived records match your search.</div>'}</div>`;
     root.querySelectorAll('[data-goto-directory]').forEach(b => b.onclick = () => ctx.navigate('directory'));
+    root.querySelectorAll('[data-arch-more]').forEach(btn => btn.onclick = () => {
+      const row = found.find(x => String(x.id) === btn.dataset.archMore && (x.imported ? '1' : '0') === btn.dataset.archImp);
+      if (row) disciplineSheet(row);
+    });
   }
   root.querySelector('#su-arch-q').oninput = e => { archView.q = e.target.value; draw(); };
   root.querySelector('#su-arch-event').onchange = e => { archView.eventId = e.target.value; draw(); };

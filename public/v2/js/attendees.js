@@ -9,11 +9,12 @@
 // (above all a failed / refused inspection) is never overwritten. Same
 // server-is-truth rule: every action is a server call, then a full re-fetch,
 // then a re-render from fresh data.
-import { api, fn, esc, money, nice, clock, marketName } from './api.js?v=20261128-110';
-import { attendeeRows, eventStats } from './data.js?v=20261128-110';
-import { parseAttendeePdf } from './pdfimport.js?v=20261128-110';
-import { printAttendance } from './print.js?v=20261128-110';
-import { imageAllowed, standardizeArea, findVendorSpot, resolvePins, composePlanCanvas, spotIds, spotLabel, spotLegend } from './floorplan.js?v=20261128-110';
+import { api, fn, esc, money, nice, clock, marketName } from './api.js?v=20261128-111';
+import { attendeeRows, eventStats } from './data.js?v=20261128-111';
+import { parseAttendeePdf } from './pdfimport.js?v=20261128-111';
+import { printAttendance } from './print.js?v=20261128-111';
+import { imageAllowed, standardizeArea, findVendorSpot, resolvePins, composePlanCanvas, spotIds, spotLabel, spotLegend } from './floorplan.js?v=20261128-111';
+import { warningsFor as discWarningsFor, banFor as discBanFor, warnSheet as discWarnSheet, banSheet as discBanSheet, unbanSheet as discUnbanSheet } from './discipline.js?v=20261128-111';
 
 const INSP_LABEL = { not_inspected: 'Inspection: Pending', approved: 'Inspection: Approved', needs_correction: 'Needs correction', refused: 'Inspection: Refused' };
 const INSP_PRINT = { not_inspected: 'Not inspected', approved: 'Approved', needs_correction: 'Needs correction', refused: 'Refused' };
@@ -62,20 +63,15 @@ export function renderAttendees(ctx, root, params = {}) {
 
   const rowsNow = () => attendeeRows(ctx.state.admin, event.id);
   const findRow = (id, imported) => rowsNow().find(r => String(r.id) === String(id) && r.imported === imported);
-  // §115 (Scott, Nov 28, 2026): written warnings and bans ride the
-  // admin payload; match a card row to its vendor by vendor_id, then
-  // email, then phone — the same identity keys the server enforces
-  // with — so a warning shows on the vendor's card at EVERY event.
-  const cleanEmail = s => String(s || '').replace(/,+\s*$/, '').trim().toLowerCase();
-  const digits = s => String(s || '').replace(/\D/g, '');
-  const warningsFor = r => (ctx.state.admin.vendorWarnings || []).filter(w =>
-    (r.vendor_id && w.vendor_id && String(w.vendor_id) === String(r.vendor_id)) ||
-    (cleanEmail(r.email) && w.email && cleanEmail(w.email) === cleanEmail(r.email)) ||
-    (digits(r.phone) && w.phone && digits(w.phone) === digits(r.phone)));
-  const banFor = r => (ctx.state.admin.bans || []).find(b => b.active && (
-    (r.user_id && b.user_id && String(b.user_id) === String(r.user_id)) ||
-    (cleanEmail(r.email) && b.email && cleanEmail(b.email) === cleanEmail(r.email)) ||
-    (digits(r.phone) && b.phone && digits(w.phone) === digits(r.phone)))) || null;
+  // §115 (Scott, Nov 28, 2026): written warnings and bans — the
+  // matching helpers and the warn/ban/unban sheets live in
+  // discipline.js, shared with every other vendor card (§118).
+  const warningsFor = r => discWarningsFor(ctx.state.admin, r);
+  const banFor = r => discBanFor(ctx.state.admin, r);
+  const discRefresh = async () => { await ctx.refreshAdmin(); draw(); };
+  const warnSheet = r => discWarnSheet(ctx, r, { subtitle: nice(event.date), refresh: discRefresh });
+  const banSheet = r => discBanSheet(ctx, r, { refresh: discRefresh });
+  const unbanSheet = (r, ban) => discUnbanSheet(ctx, r, ban, { refresh: discRefresh });
   // §73 (Scott, Nov 18, 2026): each vendor's booth spot (MR-19 and friends)
   // shows on their Attendees card and in the printed list. Assignments live
   // in the floor plans, so load them once for this event and resolve each
@@ -280,61 +276,6 @@ export function renderAttendees(ctx, root, params = {}) {
         ? api('imported-attendance', { id: r.id, state: 'remove', reason })
         : api('booking', { id: r.id, status: 'cancelled', reason }),
         'Vendor cancelled and cancellation email queued.');
-    };
-  }
-  function warnSheet(r) {
-    ctx.openSheet(`
-      <h3 class="sheet-title">Pack-up warning</h3>
-      <p><strong>${esc(r.business || r.name || 'Vendor')}</strong><br>${esc(nice(event.date))}</p>
-      <form id="v2-att-warn-form">
-        <label class="sheet-field">Why — what happened (stays on their account; the email is the standard warning letter)<textarea name="note" rows="3" maxlength="2000" required>Packed up and left before the market ended.</textarea></label>
-        <p class="note">Saving emails the vendor the official warning letter and records this warning — with your note — on their account, where it shows on their card at every future market.</p>
-        <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Never mind</button><button class="btn danger">Send warning &amp; save to account</button></div>
-      </form>`);
-    ctx.sheetEl.querySelector('#v2-att-warn-form').onsubmit = async e => {
-      e.preventDefault();
-      const note = new FormData(e.target).get('note');
-      ctx.closeSheet();
-      try {
-        const out = await api('vendor-warn', { id: r.id, imported: r.imported, note });
-        await ctx.refreshAdmin();
-        draw();
-        ctx.toast(out.emailed
-          ? 'Warning emailed to ' + (r.business || r.name) + ' and saved on their account.'
-          : 'Warning saved on their account — no valid email on file to send it to.');
-      } catch (err) { ctx.toast(err.message, true); }
-    };
-  }
-  function banSheet(r) {
-    ctx.openSheet(`
-      <h3 class="sheet-title">Ban vendor</h3>
-      <p><strong>${esc(r.business || r.name || 'Vendor')}</strong></p>
-      <form id="v2-att-ban-form">
-        <label class="sheet-field">Reason (included in the email to the vendor)<textarea name="reason" rows="3" maxlength="2000" required placeholder="Why is this vendor banned?"></textarea></label>
-        <p class="note">Saving bans the vendor, emails them the ban with this reason, cancels ALL their future bookings and releases those spaces. No refunds are issued for the cancelled bookings. If the ban is later lifted, cancelled bookings are not restored.</p>
-        <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Keep vendor</button><button class="btn danger">Ban vendor &amp; email them</button></div>
-      </form>`);
-    ctx.sheetEl.querySelector('#v2-att-ban-form').onsubmit = async e => {
-      e.preventDefault();
-      const reason = new FormData(e.target).get('reason');
-      ctx.closeSheet();
-      try {
-        const out = await api('ban-vendor', { id: r.id, imported: r.imported, reason });
-        await ctx.refreshAdmin();
-        draw();
-        ctx.toast('Vendor banned' + (out.emailed ? ' and emailed' : ' (no valid email on file)') + '. ' + out.cancelled + ' future booking' + (out.cancelled === 1 ? '' : 's') + ' cancelled, no refunds.');
-      } catch (err) { ctx.toast(err.message, true); }
-    };
-  }
-  function unbanSheet(r, ban) {
-    ctx.openSheet(`
-      <h3 class="sheet-title">Unban vendor</h3>
-      <p><strong>${esc(r.business || r.name || 'Vendor')}</strong></p>
-      <p class="note">This lifts the ban so the vendor can book again — use it if the ban was placed in error. Bookings cancelled when the ban was placed are NOT restored; the vendor books fresh. The ban record stays on file, marked inactive.</p>
-      <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Keep the ban</button><button class="btn danger" id="v2-att-unban-go">Unban vendor</button></div>`);
-    ctx.sheetEl.querySelector('#v2-att-unban-go').onclick = () => {
-      ctx.closeSheet();
-      mutate(() => api('ban', { id: ban.id, active: false }), 'Ban lifted for ' + (r.business || r.name) + '.');
     };
   }
   function featuredSheet(r) {
