@@ -212,6 +212,40 @@ export async function topUpSeptemberTumblerCredits(sql) {
   return work(sql);
 }
 
+// §124 (Scott, Nov 29, 2026): the other side of the barter ledger —
+// the tumblers Ashley has actually MADE for Scott. Kept in its own
+// table (not market.expenses) so made tumblers never pollute the
+// expense reports; the Expenses screen nets them against the credit
+// rows at $20 each and shows the final total still outstanding.
+export async function ensureTumblerMadeTable(sql) {
+  await sql`create table if not exists market.tumbler_made(id uuid primary key default gen_random_uuid(), made_date date not null, quantity integer not null check(quantity > 0), description text not null default '', created_at timestamptz not null default now())`;
+  await sql`alter table market.tumbler_made enable row level security`;
+}
+
+export async function logTumblerMade(sql, { date, quantity, description } = {}) {
+  const day = String(date || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw Error('Enter the date she made them.');
+  const qty = Number(quantity);
+  if (!Number.isInteger(qty) || qty < 1 || qty > 100) throw Error('Enter how many tumblers she made (1–100).');
+  const desc = String(description || '').trim().slice(0, 300);
+  await ensureTumblerMadeTable(sql);
+  const [row] = await sql`insert into market.tumbler_made(made_date, quantity, description) values(${day}, ${qty}, ${desc}) returning id, made_date::text as made_date, quantity, description`;
+  return row;
+}
+
+export async function deleteTumblerMade(sql, { id } = {}) {
+  if (!id) throw Error('Choose an entry to remove.');
+  await ensureTumblerMadeTable(sql);
+  const rows = await sql`delete from market.tumbler_made where id = ${id} returning id`;
+  if (!rows.length) throw Error('That entry is already gone.');
+  return { ok: true };
+}
+
+export async function listTumblerMade(sql) {
+  await ensureTumblerMadeTable(sql);
+  return sql`select id, made_date::text as made_date, quantity, description, created_at from market.tumbler_made order by made_date, created_at`;
+}
+
 // One-time correction of the entries Scott flagged as "all wrong":
 // four lumped rows, every one expense-dated Oct 20, 2026, totalling
 // $120 / 6 tumblers, pointing at the Oct 10 / Nov 28 / Dec 5 /

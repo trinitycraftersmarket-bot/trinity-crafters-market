@@ -11,8 +11,11 @@
 // per tumbler, dated on the market date (server/tumbler-credit.mjs),
 // and the Tumbler Credit Report groups those rows back into one
 // line per market date.
-import { api, esc, nice, todayKey } from './api.js?v=20261129-123';
-import { printExpenseReport } from './print.js?v=20261129-123';
+// §124: the "Tumblers Ashley has made" section logs the delivery
+// side of the barter (admin.tumblerMade, market.tumbler_made) and
+// nets it against the credits at $20 each for the final total.
+import { api, esc, nice, todayKey } from './api.js?v=20261129-124';
+import { printExpenseReport } from './print.js?v=20261129-124';
 
 const usd = n => '$' + (Number(n || 0) / 100).toFixed(2);
 const dateKey = v => String(v || '').slice(0, 10);
@@ -95,6 +98,10 @@ export function renderExpenses(ctx, root) {
       return m;
     }, new Map()).values()];
     for (const g of tumblerByDate) g.notes = `${g.quantity} tumbler${g.quantity === 1 ? '' : 's'} at $20 each; $${(g.amount / 100).toFixed(0)} non-cash credit against Salty Luna Co invoice.`;
+    // §124: tumblers Ashley has made, netted against the credits.
+    const madeRows = [...(a.tumblerMade || [])].sort((x, y) => dateKey(x.made_date).localeCompare(dateKey(y.made_date)));
+    const madeCount = madeRows.reduce((n, r) => n + Number(r.quantity || 0), 0);
+    const balanceCount = tumblerCount - madeCount;
 
     root.innerHTML = `
     <p class="eyebrow">Money</p>
@@ -125,6 +132,31 @@ export function renderExpenses(ctx, root) {
         <p class="note" id="v2-exp-tumbler-preview"></p>
         <div class="sheet-actions"><button class="btn primary">Log tumbler credit</button></div>
       </form>
+    </section>
+
+    <section class="card">
+      <h3 class="section-title first">Tumblers Ashley has made</h3>
+      <p class="note">Log the tumblers Ashley has actually made for you. Each one works off $20 of her credits — the final total is what she still has to make.</p>
+      <div class="stat-grid">
+        <div class="stat"><b>${tumblerCount} · ${usd(tumblerTotal)}</b><span>Credits given</span></div>
+        <div class="stat"><b>${madeCount} · ${usd(madeCount * 2000)}</b><span>Tumblers made</span></div>
+        <div class="stat"><b>${Math.max(balanceCount, 0)} · ${usd(Math.max(balanceCount, 0) * 2000)}</b><span>Final total still to make</span></div>
+      </div>
+      ${balanceCount < 0 ? `<p class="note">She is ${-balanceCount} tumbler${-balanceCount === 1 ? '' : 's'} ahead — ${usd(-balanceCount * 2000)} of credit in her favor.</p>` : ''}
+      <form id="v2-exp-made-form">
+        <label class="sheet-field">Date made<input name="made_date" type="date" value="${todayKey()}" required></label>
+        <label class="sheet-field">How many<input name="quantity" type="number" min="1" max="100" step="1" value="1" required></label>
+        <label class="sheet-field">What they were (optional)<input name="description" maxlength="300" placeholder="e.g. Icon client gifts"></label>
+        <div class="sheet-actions"><button class="btn primary">Add tumblers made</button></div>
+      </form>
+      <div class="vendor-list">
+        ${madeRows.map(m => `
+        <article class="card vendor">
+          <div class="vendor-top"><div><h3>${Number(m.quantity)} tumbler${Number(m.quantity) === 1 ? '' : 's'}${m.description ? ' — ' + esc(m.description) : ''}</h3>
+          <div class="contact">${esc(nice(m.made_date))} · ${usd(Number(m.quantity) * 2000)}</div></div>
+          <button class="btn small danger" data-del-made="${esc(m.id)}">Delete</button></div>
+        </article>`).join('') || '<div class="card empty-card">No tumblers logged as made yet.</div>'}
+      </div>
     </section>
 
     <section class="card">
@@ -172,7 +204,7 @@ export function renderExpenses(ctx, root) {
     </div>`;
 
     root.querySelector('#v2-exp-tumbler-print').onclick = () => {
-      try { printExpenseReport(tumblerRows, 'Ashley / Salty Luna Co — tumbler merchandise credits', isTumblerRow); }
+      try { printExpenseReport(tumblerRows, 'Ashley / Salty Luna Co — tumbler merchandise credits', isTumblerRow, `<span>Tumblers made: ${madeCount}</span><span>Still to make: ${Math.max(balanceCount, 0)} (${usd(Math.max(balanceCount, 0) * 2000)})</span>`); }
       catch (e) { ctx.toast(e.message, true); }
     };
     root.querySelector('#v2-exp-form').onsubmit = e => {
@@ -221,6 +253,19 @@ export function renderExpenses(ctx, root) {
       catch (e) { ctx.toast(e.message, true); }
     };
     root.querySelector('#v2-exp-csv').onclick = () => csvDownload(shown);
+    const mForm = root.querySelector('#v2-exp-made-form');
+    mForm.onsubmit = async e => {
+      e.preventDefault();
+      const f = new FormData(e.target);
+      try {
+        await api('expense', { tumbler_made: true, made_date: f.get('made_date'), quantity: Number(f.get('quantity')), description: f.get('description') });
+        await ctx.refreshAdmin();
+        drawAll();
+        ctx.toast('Tumblers logged as made.');
+      } catch (err) { ctx.toast(err.message, true); }
+    };
+    root.querySelectorAll('[data-del-made]').forEach(b => b.onclick = () =>
+      mutate(() => api('expense', { tumbler_made_delete: true, id: b.dataset.delMade }), 'Entry removed.'));
     root.querySelectorAll('[data-del-expense]').forEach(b => b.onclick = () =>
       mutate(() => api('expense', { id: b.dataset.delExpense }), 'Expense deleted.'));
   }
