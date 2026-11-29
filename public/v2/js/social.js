@@ -7,7 +7,7 @@
 // Here every Facebook/Instagram channel is shown; a disconnected or
 // locked one is greyed, un-selectable, and labelled with the fix —
 // reconnect it in Buffer.
-import { fnGet, fn, fnForm, esc, nice } from './api.js?v=20261129-120';
+import { fnGet, fn, fnForm, esc, nice } from './api.js?v=20261129-121';
 
 export function renderSocial(ctx, root) {
   root.innerHTML = `

@@ -57,6 +57,55 @@ export const TUMBLER_FIX_PLAN = [
   ['2026-12-05', 4000]
 ];
 
+// §121 (Scott, Nov 29, 2026): September extension. Ashley's last
+// invoice payment covered August, so the September market dates are
+// credited too — same rule as §120, $40 per Trinity date, one $20
+// tumbler at a time, dated on the market date itself.
+export const TUMBLER_SEPTEMBER_PLAN = [
+  ['2026-09-12', 4000],
+  ['2026-09-26', 4000]
+];
+
+// Adds the September rows ONLY on top of the exact §121 precondition:
+// the live tumbler rows are precisely the §120 fix's output (13 rows,
+// $260 / 13 tumblers, per-date counts matching TUMBLER_FIX_PLAN, every
+// row $20 / qty 1 and expense-dated on its market date). Any deviation
+// — including the September rows already being present — and it does
+// nothing, so it can never run twice or stack onto a changed ledger.
+// The September events resolve at the Oct 10 event's location (the
+// Hampton Inn Trinity dates); ambiguity aborts untouched.
+export async function addSeptemberTumblerCredits(sql) {
+  await ensureTumblerExpenseColumns(sql);
+  const work = async tx => {
+    const rows = await tx`select x.id, x.amount, x.tumbler_quantity, x.expense_date::text as expense_date, x.event_id, e.date::text as event_date, e.location_id from market.expenses x left join market.events e on e.id = x.event_id where lower(trim(x.category)) = 'tumbler credit' or lower(x.description) like '%tumbler credit%'`;
+    const total = rows.reduce((n, r) => n + Number(r.amount || 0), 0);
+    const qty = rows.reduce((n, r) => n + Number(r.tumbler_quantity || 0), 0);
+    if (rows.length !== 13 || total !== 26000 || qty !== 13) return { added: false };
+    const counts = new Map();
+    for (const r of rows) {
+      if (!r.event_id || !r.event_date) return { added: false };
+      if (Number(r.amount) !== TUMBLER_CREDIT_CENTS || Number(r.tumbler_quantity) !== 1) return { added: false };
+      if (dayKey(r.expense_date) !== r.event_date) return { added: false };
+      counts.set(r.event_date, (counts.get(r.event_date) || 0) + 1);
+    }
+    if (counts.size !== TUMBLER_FIX_PLAN.length) return { added: false };
+    for (const [day, cents] of TUMBLER_FIX_PLAN)
+      if (counts.get(day) !== cents / TUMBLER_CREDIT_CENTS) return { added: false };
+    const anchor = rows.find(r => r.event_date === '2026-10-10');
+    if (!anchor || !anchor.location_id) return { added: false };
+    const events = [];
+    for (const [day, cents] of TUMBLER_SEPTEMBER_PLAN) {
+      const found = await tx`select id, date from market.events where date = ${day} and location_id = ${anchor.location_id}`;
+      if (found.length !== 1) return { added: false };
+      events.push([found[0], cents / TUMBLER_CREDIT_CENTS]);
+    }
+    for (const [ev, count] of events) await insertTumblerRows(tx, ev, count);
+    return { added: true };
+  };
+  if (sql.begin) return sql.begin(work);
+  return work(sql);
+}
+
 // One-time correction of the entries Scott flagged as "all wrong":
 // four lumped rows, every one expense-dated Oct 20, 2026, totalling
 // $120 / 6 tumblers, pointing at the Oct 10 / Nov 28 / Dec 5 /
