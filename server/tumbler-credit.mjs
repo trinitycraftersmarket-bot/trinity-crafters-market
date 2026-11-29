@@ -1,0 +1,103 @@
+// §120: tumbler-credit logging + a one-time guarded correction
+// (Scott, Nov 29, 2026). Ashley / Salty Luna Co is paid for the
+// trip-gift tumblers in booth credit: every market date she would
+// have paid for is credited back ONE tumbler at a time — $20 per
+// tumbler, as separate expense rows dated on the market date itself,
+// never one lumped row. The Tumbler Credit Report
+// (public/v2/js/expenses.js) reads these rows back: category
+// 'Tumbler Credit', tumbler_quantity 1 per row.
+export const TUMBLER_CREDIT_CENTS = 2000;
+export const TUMBLER_PAYEE = 'Ashley / Salty Luna Co';
+export const TUMBLER_MAX_PER_LOG = 25;
+export const TUMBLER_NOTE = '1 tumbler at $20; $20 non-cash credit against Salty Luna Co invoice.';
+
+export async function ensureTumblerExpenseColumns(sql) {
+  await sql`alter table market.expenses add column if not exists payee text not null default ''`;
+  await sql`alter table market.expenses add column if not exists settled_at timestamptz`;
+  await sql`alter table market.expenses add column if not exists settled_by text`;
+  await sql`alter table market.expenses add column if not exists tumbler_quantity integer`;
+  await sql`alter table market.expenses add column if not exists tumbler_source_type text`;
+  await sql`alter table market.expenses add column if not exists tumbler_source_id uuid`;
+}
+
+const dayKey = v => (v instanceof Date ? v.toISOString() : String(v || '')).slice(0, 10);
+
+async function insertTumblerRows(tx, ev, count) {
+  for (let i = 0; i < count; i++)
+    await tx`insert into market.expenses(expense_date, event_id, description, category, amount, notes, payee, tumbler_quantity) values(${dayKey(ev.date)}, ${ev.id}, 'Tumbler Credit', 'Tumbler Credit', ${TUMBLER_CREDIT_CENTS}, ${TUMBLER_NOTE}, ${TUMBLER_PAYEE}, 1)`;
+}
+
+// Log one market date's worth of tumbler credits: `amountCents` is
+// what Ashley would have paid for that date ($40 a Trinity date,
+// $60 for the Nov 28, 2026 Lutz date) and must be a whole number of
+// $20 tumblers. Returns {count, total, expense_date}.
+export async function logTumblerCredits(sql, { eventId, amountCents } = {}) {
+  if (!eventId) throw Error('Choose a market date.');
+  if (!Number.isInteger(amountCents) || amountCents <= 0) throw Error('Enter what she would have paid for that date.');
+  if (amountCents % TUMBLER_CREDIT_CENTS) throw Error('Tumbler credits log in $20 increments — enter a multiple of $20.');
+  const count = amountCents / TUMBLER_CREDIT_CENTS;
+  if (count > TUMBLER_MAX_PER_LOG) throw Error('That is more tumblers than one market date can carry — check the amount.');
+  await ensureTumblerExpenseColumns(sql);
+  const [ev] = await sql`select id, date from market.events where id = ${eventId}`;
+  if (!ev) throw Error('Choose a market date.');
+  if (sql.begin) await sql.begin(async tx => insertTumblerRows(tx, ev, count));
+  else await insertTumblerRows(sql, ev, count);
+  return { count, total: amountCents, expense_date: dayKey(ev.date) };
+}
+
+// The correction Scott specified on Nov 29, 2026: the credit runs
+// from her earliest market date in this stretch, $40 per date ($60
+// for Lutz on Nov 28), logged one $20 tumbler at a time.
+export const TUMBLER_FIX_PLAN = [
+  ['2026-10-10', 4000],
+  ['2026-10-24', 4000],
+  ['2026-11-07', 4000],
+  ['2026-11-21', 4000],
+  ['2026-11-28', 6000],
+  ['2026-12-05', 4000]
+];
+
+// One-time correction of the entries Scott flagged as "all wrong":
+// four lumped rows, every one expense-dated Oct 20, 2026, totalling
+// $120 / 6 tumblers, pointing at the Oct 10 / Nov 28 / Dec 5 /
+// Jan 9 market dates. The fix applies ONLY while that exact state
+// is present — any deviation and it does nothing — and replaces
+// those rows with TUMBLER_FIX_PLAN ($260 / 13 tumblers) in one
+// transaction, so it can never run twice or touch anything else.
+// Dates the wrong rows already point at reuse those very events;
+// the two dates in between (Oct 24, Nov 21) resolve at the Oct 10
+// event's location, and any ambiguity aborts the fix untouched.
+export async function fixTumblerCreditEntries(sql) {
+  await ensureTumblerExpenseColumns(sql);
+  const work = async tx => {
+    const rows = await tx`select x.id, x.amount, x.tumbler_quantity, x.expense_date::text as expense_date, x.event_id, e.date::text as event_date, e.location_id from market.expenses x left join market.events e on e.id = x.event_id where lower(trim(x.category)) = 'tumbler credit' or lower(x.description) like '%tumbler credit%'`;
+    const total = rows.reduce((n, r) => n + Number(r.amount || 0), 0);
+    const qty = rows.reduce((n, r) => n + Number(r.tumbler_quantity || 0), 0);
+    const byDate = new Map(rows.map(r => [r.event_date, r]));
+    const wrongDates = ['2026-10-10', '2026-11-28', '2026-12-05', '2027-01-09'];
+    if (rows.length !== 4 || total !== 12000 || qty !== 6 ||
+        !rows.every(r => dayKey(r.expense_date) === '2026-10-20') ||
+        !wrongDates.every(d => byDate.has(d))) return { fixed: false };
+    const anchor = byDate.get('2026-10-10');
+    if (!anchor.event_id || !anchor.location_id) return { fixed: false };
+    const events = [];
+    for (const [day, cents] of TUMBLER_FIX_PLAN) {
+      let ev;
+      if (byDate.has(day)) {
+        const r = byDate.get(day);
+        if (!r.event_id) return { fixed: false };
+        ev = { id: r.event_id, date: day };
+      } else {
+        const found = await tx`select id, date from market.events where date = ${day} and location_id = ${anchor.location_id}`;
+        if (found.length !== 1) return { fixed: false };
+        ev = found[0];
+      }
+      events.push([ev, cents / TUMBLER_CREDIT_CENTS]);
+    }
+    for (const r of rows) await tx`delete from market.expenses where id = ${r.id}`;
+    for (const [ev, count] of events) await insertTumblerRows(tx, ev, count);
+    return { fixed: true };
+  };
+  if (sql.begin) return sql.begin(work);
+  return work(sql);
+}

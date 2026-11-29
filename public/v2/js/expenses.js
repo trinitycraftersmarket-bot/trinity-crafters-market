@@ -7,8 +7,12 @@
 // description mentioning it), same filter/sort math, same print
 // documents. Vendor cancellation credits are intentionally excluded —
 // they are not expenses.
-import { api, esc, nice, todayKey } from './api.js?v=20261128-112';
-import { printExpenseReport } from './print.js?v=20261128-112';
+// §120: the "Log a tumbler credit" form writes one $20 expense row
+// per tumbler, dated on the market date (server/tumbler-credit.mjs),
+// and the Tumbler Credit Report groups those rows back into one
+// line per market date.
+import { api, esc, nice, todayKey } from './api.js?v=20261129-120';
+import { printExpenseReport } from './print.js?v=20261129-120';
 
 const usd = n => '$' + (Number(n || 0) / 100).toFixed(2);
 const dateKey = v => String(v || '').slice(0, 10);
@@ -79,6 +83,18 @@ export function renderExpenses(ctx, root) {
     const shownTotal = shown.reduce((n, r) => n + Number(r.amount || 0), 0);
     const shownQty = shown.reduce((n, r) => n + Number(r.quantity || 0), 0);
     const eventOptions = [...(a.allEvents || [])].sort((x, y) => dateKey(y.date).localeCompare(dateKey(x.date)));
+    const eventOptionsAsc = [...eventOptions].reverse();
+    // §120: one report line per market date — the stored rows are one
+    // $20 tumbler each, so group them back up by date for the report.
+    const tumblerByDate = [...tumblerRows.reduce((m, r) => {
+      const key = dateKey(r.event_date || r.expense_date);
+      const g = m.get(key) || { ...r, quantity: 0, amount: 0 };
+      g.quantity += Number(r.quantity || 0);
+      g.amount += Number(r.amount || 0);
+      m.set(key, g);
+      return m;
+    }, new Map()).values()];
+    for (const g of tumblerByDate) g.notes = `${g.quantity} tumbler${g.quantity === 1 ? '' : 's'} at $20 each; $${(g.amount / 100).toFixed(0)} non-cash credit against Salty Luna Co invoice.`;
 
     root.innerHTML = `
     <p class="eyebrow">Money</p>
@@ -91,13 +107,24 @@ export function renderExpenses(ctx, root) {
       <div class="stat-grid">
         <div class="stat"><b>${usd(tumblerTotal)}</b><span>Total tumbler credits</span></div>
         <div class="stat"><b>${tumblerCount}</b><span>Total tumblers</span></div>
-        <div class="stat"><b>${tumblerRows.length}</b><span>Market dates</span></div>
+        <div class="stat"><b>${tumblerByDate.length}</b><span>Market dates</span></div>
       </div>
       <div class="vendor-actions"><button class="btn primary small" id="v2-exp-tumbler-print" ${tumblerRows.length ? '' : 'disabled'}>Print Tumbler Credit Report</button></div>
       <div class="tbl-wrap"><table class="tbl"><thead><tr><th>Market date</th><th>Market</th><th>Tumblers</th><th>Invoice credit</th><th>Notes</th></tr></thead><tbody>
-        ${tumblerRows.map(r => `<tr><td>${esc(fmtDate(r.event_date))}</td><td>${esc(r.market)}</td><td>${r.quantity}</td><td><strong>${usd(r.amount)}</strong></td><td>${esc(r.notes || '')}</td></tr>`).join('') || '<tr><td colspan="5">No tumbler credits have been recorded.</td></tr>'}
+        ${tumblerByDate.map(r => `<tr><td>${esc(fmtDate(r.event_date))}</td><td>${esc(r.market)}</td><td>${r.quantity}</td><td><strong>${usd(r.amount)}</strong></td><td>${esc(r.notes || '')}</td></tr>`).join('') || '<tr><td colspan="5">No tumbler credits have been recorded.</td></tr>'}
       </tbody></table></div>
       <p class="note">This report shows recorded credits. Verify that the same amounts are deducted from the corresponding invoices before marking them reconciled.</p>
+    </section>
+
+    <section class="card">
+      <h3 class="section-title first">Log a tumbler credit</h3>
+      <p class="note">Pick Ashley's market date and enter what she would have paid for it — $40 for a Trinity date. It logs one tumbler at a time, $20 each, as separate entries dated on that market date.</p>
+      <form id="v2-exp-tumbler-form">
+        <label class="sheet-field">Market date<select name="event_id" required><option value="">Choose a market date…</option>${eventOptionsAsc.map(e => `<option value="${esc(e.id)}">${esc(nice(e.date))} — ${esc((a.locations || []).find(l => String(l.id) === String(e.location_id))?.market_name || e.title || 'Market')}</option>`).join('')}</select></label>
+        <label class="sheet-field">What she would have paid ($)<input name="amount" type="number" min="20" step="20" value="40" required></label>
+        <p class="note" id="v2-exp-tumbler-preview"></p>
+        <div class="sheet-actions"><button class="btn primary">Log tumbler credit</button></div>
+      </form>
     </section>
 
     <section class="card">
@@ -158,6 +185,28 @@ export function renderExpenses(ctx, root) {
         amount: Math.round(Number(f.get('amount')) * 100),
         notes: f.get('notes')
       }), 'Expense saved.');
+    };
+    const tForm = root.querySelector('#v2-exp-tumbler-form');
+    const tPreview = root.querySelector('#v2-exp-tumbler-preview');
+    const tAmount = tForm.querySelector('[name=amount]');
+    const paintPreview = () => {
+      const dollars = Number(tAmount.value);
+      if (!dollars || dollars <= 0) { tPreview.textContent = ''; return; }
+      tPreview.textContent = dollars % 20 === 0
+        ? `= ${dollars / 20} tumbler${dollars === 20 ? '' : 's'} at $20 each.`
+        : 'Tumbler credits log in $20 increments — round to a multiple of $20.';
+    };
+    tAmount.oninput = paintPreview;
+    paintPreview();
+    tForm.onsubmit = async e => {
+      e.preventDefault();
+      const f = new FormData(e.target);
+      try {
+        const r = await api('expense', { tumbler_credit: true, event_id: f.get('event_id'), amount: Math.round(Number(f.get('amount')) * 100) });
+        await ctx.refreshAdmin();
+        drawAll();
+        ctx.toast(`Logged ${r.count} tumbler credit${r.count === 1 ? '' : 's'} — ${usd(r.total)}.`);
+      } catch (err) { ctx.toast(err.message, true); }
     };
     root.querySelector('#v2-exp-kind').value = view.kind;
     root.querySelector('#v2-exp-market').value = view.market;

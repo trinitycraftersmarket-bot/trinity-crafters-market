@@ -5,8 +5,8 @@
 // from fresh server payloads (mine / move-requests mine / vendor-credit
 // mine / public / vendor-profile get), and every mutation re-fetches
 // before re-rendering — no optimistic local copies.
-import { api, fn, esc, nice, money } from './api.js?v=20261128-112';
-import { renderVendorFloorPlan } from './floorplan.js?v=20261128-112';
+import { api, fn, esc, nice, money } from './api.js?v=20261129-120';
+import { renderVendorFloorPlan } from './floorplan.js?v=20261129-120';
 
 const todayStr = () => new Date().toLocaleDateString('en-CA');
 const upcoming = r => String(r.date || '') >= todayStr();
