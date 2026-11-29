@@ -11,7 +11,7 @@ import {ensureLocationRegularPrice,isRegularVendor,regularAwarePrice} from '../.
 import {ensureCoupons,resolveCoupon,applyCouponPrice,normalizeCouponCode} from '../../server/coupons.mjs';
 import {ensureHallway,hallwayFallbackSpace} from '../../server/hallway.mjs';
 import {vendorPaymentHistory,recordManualPayment,ensureVendorPaymentColumns} from '../../server/vendor-payments.mjs';
-import {logTumblerCredits,fixTumblerCreditEntries,addSeptemberTumblerCredits,addSeptember19TumblerCredit} from '../../server/tumbler-credit.mjs';
+import {logTumblerCredits,fixTumblerCreditEntries,addSeptemberTumblerCredits,addSeptember19TumblerCredit,topUpSeptemberTumblerCredits} from '../../server/tumbler-credit.mjs';
 import {pickAreaAttachment,allAreaAttachments,blockedRecipients} from '../../server/floorplan-mail.mjs';
 const paypalBase=()=>process.env.PAYPAL_ENV==='live'?'https://api-m.paypal.com':'https://api-m.sandbox.paypal.com';
 async function paypalToken(){
@@ -947,6 +947,11 @@ ${description}`;
   // weekly (Sep 12, 19, 26 per invoice #000061). If the two-date
   // §121 already fired, this adds Sep 19 on that exact state only.
   try{await addSeptember19TumblerCredit(sql);}catch(e){console.error('tumbler september 19 credit',e);}
+  // §123: September top-up (Scott, Nov 29, 2026) — the Sep 12 market
+  // day has no event row in the app at all, which blocked §121/§122;
+  // this per-date top-up recreates that day from Sep 19's setup and
+  // adds only the September rows still missing.
+  try{await topUpSeptemberTumblerCredits(sql);}catch(e){console.error('tumbler september top-up',e);}
   return json({...(await publicData()),applicationAttempts,monthlyInvoices,paymentLog,importedAttendees:await sql`select * from market.imported_attendees order by created_at`,locations:await sql`select * from market.locations order by name`,allCategories:await sql`select * from market.categories order by name`,categoryLimits:await sql`select * from market.event_category_limits`,allEvents:await sql`select * from market.events order by date desc`,applications:await sql`select b.*,a.name,a.email,a.phone,a.billing_address,a.business,a.description,a.photos,a.category_id,a.exception_reason,a.referral_source,a.referral_group,a.ban_flagged,a.ban_match_reason,a.review_notes,a.user_id,a.vendor_id,a.agreements,a.regular_vendor,a.monthly_billing_amount,a.paypal_subscription_id,a.paypal_subscription_status,a.paypal_plan_id,a.coupon_code,e.date,e.start_time,e.end_time,l.name location,c.name category from market.bookings b join market.applications a on a.id=b.application_id join market.events e on e.id=b.event_id join market.locations l on l.id=e.location_id join market.categories c on c.id=a.category_id order by a.created_at desc`,coupons:await sql`select * from market.coupons order by created_at`,bans:await sql`select * from market.bans order by created_at desc`,vendorWarnings:await sql`select * from market.vendor_warnings order by created_at desc`,expenses:await sql`select x.*,e.date event_date from market.expenses x left join market.events e on e.id=x.event_id order by x.expense_date desc,x.created_at desc`,settings:await sql`select * from market.settings`,mail:await sql`select id,recipient,subject,error,sent_at from market.outbox order by created_at desc limit 25`,waitlistOffers:await sql`select * from market.waitlist_offers order by created_at desc limit 500`,integrations:{mail:!!(process.env.RESEND_API_KEY&&process.env.MAIL_FROM),calendar:!!(process.env.GOOGLE_REFRESH_TOKEN&&process.env.GOOGLE_CLIENT_ID&&process.env.GOOGLE_CLIENT_SECRET),ai:!!process.env.OPENAI_API_KEY,paypal:!!(process.env.PAYPAL_CLIENT_ID&&process.env.PAYPAL_CLIENT_SECRET)}});
  }
  if(action==='photo'){const path=url.searchParams.get('path');const [owner]=await sql`select id from market.applications where photos @> ${sql.json([path])}::jsonb limit 1`;if(!owner)return json({error:'Photo not found'},404);const {data,error}=await supa().storage.from('vendor-photos').createSignedUrl(path,120);if(error)throw Error('Could not open photo.');return json({url:data.signedUrl});}

@@ -148,6 +148,70 @@ export async function addSeptember19TumblerCredit(sql) {
   return work(sql);
 }
 
+// §123 (Scott, Nov 29, 2026): September top-up that tolerates the
+// real live state. The exact-state guards in §121/§122 could never
+// fire: the Sep 12, 2026 market day has NO event row in
+// market.events (the app's seed calendar starts Sep 26, 2026; a
+// Sep 19 event was re-created later, Sep 12 never was), so the
+// September events never all resolved and the extension aborted
+// whole. This top-up works per date instead: it requires the §120
+// Oct–Dec output intact and no tumbler rows on any unexpected date,
+// then for each September date adds only the rows still missing
+// (2 per date = $40), resolving the day's event by date — and for a
+// date with no event at all, recreating the missing market day from
+// the Sep 19 event's setup (the Oct 10 event as fallback). Rows
+// Scott logs by hand count toward a date's two, so manual and
+// automatic logging can never stack past $40 a date.
+export const TUMBLER_SEPTEMBER_DATES = ['2026-09-12', '2026-09-19', '2026-09-26'];
+
+export async function topUpSeptemberTumblerCredits(sql) {
+  await ensureTumblerExpenseColumns(sql);
+  const work = async tx => {
+    const rows = await tx`select x.amount, x.tumbler_quantity, x.expense_date::text as expense_date, x.event_id, e.date::text as event_date, e.location_id from market.expenses x left join market.events e on e.id = x.event_id where lower(trim(x.category)) = 'tumbler credit' or lower(x.description) like '%tumbler credit%'`;
+    const counts = new Map();
+    for (const r of rows) {
+      if (Number(r.amount) !== TUMBLER_CREDIT_CENTS || Number(r.tumbler_quantity) !== 1) return { added: false };
+      const day = r.event_date || dayKey(r.expense_date);
+      counts.set(day, (counts.get(day) || 0) + 1);
+    }
+    const known = new Set([...TUMBLER_FIX_PLAN.map(([d]) => d), ...TUMBLER_SEPTEMBER_DATES]);
+    for (const day of counts.keys()) if (!known.has(day)) return { added: false };
+    for (const [day, cents] of TUMBLER_FIX_PLAN)
+      if (counts.get(day) !== cents / TUMBLER_CREDIT_CENTS) return { added: false };
+    const anchor = rows.find(r => r.event_date === '2026-10-10');
+    if (!anchor || !anchor.location_id || !anchor.event_id) return { added: false };
+    // Resolve every September event before inserting anything, so a
+    // failure leaves the ledger untouched.
+    const resolved = new Map();
+    let template = null;
+    for (const day of TUMBLER_SEPTEMBER_DATES) {
+      const found = await tx`select * from market.events where date = ${day}`;
+      const ev = found.length === 1 ? found[0] : found.find(e => e.location_id === anchor.location_id);
+      if (!ev && found.length) return { added: false };
+      if (ev) { resolved.set(day, ev); if (day === '2026-09-19') template = ev; }
+    }
+    if (!template) {
+      const [anchorEv] = await tx`select * from market.events where id = ${anchor.event_id}`;
+      template = anchorEv;
+    }
+    if (!template) return { added: false };
+    let inserted = 0, createdEvent = false;
+    for (const day of TUMBLER_SEPTEMBER_DATES) {
+      let ev = resolved.get(day);
+      if (!ev) {
+        const [created] = await tx`insert into market.events(date, location_id, title, start_time, end_time, indoor_capacity, outdoor_capacity, indoor_price, outdoor_price, hallway_capacity, hallway_price, hallway_open, open, sold_out, indoor_open, outdoor_open) values(${day}, ${template.location_id}, ${template.title || 'Trinity Crafters Market'}, ${template.start_time || '10:00'}, ${template.end_time || '15:00'}, ${template.indoor_capacity}, ${template.outdoor_capacity}, ${template.indoor_price}, ${template.outdoor_price}, ${template.hallway_capacity ?? 0}, ${template.hallway_price ?? 4500}, ${template.hallway_open !== false}, ${template.open === true}, ${template.sold_out === true}, ${template.indoor_open !== false}, ${template.outdoor_open !== false}) returning id, date`;
+        ev = created;
+        createdEvent = true;
+      }
+      const need = 2 - (counts.get(day) || 0);
+      if (need > 0) { await insertTumblerRows(tx, ev, need); inserted += need; }
+    }
+    return { added: inserted > 0, createdEvent };
+  };
+  if (sql.begin) return sql.begin(work);
+  return work(sql);
+}
+
 // One-time correction of the entries Scott flagged as "all wrong":
 // four lumped rows, every one expense-dated Oct 20, 2026, totalling
 // $120 / 6 tumblers, pointing at the Oct 10 / Nov 28 / Dec 5 /
