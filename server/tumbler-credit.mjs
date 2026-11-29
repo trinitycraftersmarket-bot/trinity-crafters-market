@@ -60,9 +60,14 @@ export const TUMBLER_FIX_PLAN = [
 // §121 (Scott, Nov 29, 2026): September extension. Ashley's last
 // invoice payment covered August, so the September market dates are
 // credited too — same rule as §120, $40 per Trinity date, one $20
-// tumbler at a time, dated on the market date itself.
+// tumbler at a time, dated on the market date itself. September ran
+// WEEKLY (invoice #000061, paid Aug 24, 2026: "Trinity Crafters
+// Market 9/12 9/19 and 9/26", 3 × $40) — three dates, not the two
+// the later every-other-Saturday cadence suggested (§122 correction,
+// Scott's invoice screenshot, Nov 29, 2026).
 export const TUMBLER_SEPTEMBER_PLAN = [
   ['2026-09-12', 4000],
+  ['2026-09-19', 4000],
   ['2026-09-26', 4000]
 ];
 
@@ -100,6 +105,43 @@ export async function addSeptemberTumblerCredits(sql) {
       events.push([found[0], cents / TUMBLER_CREDIT_CENTS]);
     }
     for (const [ev, count] of events) await insertTumblerRows(tx, ev, count);
+    return { added: true };
+  };
+  if (sql.begin) return sql.begin(work);
+  return work(sql);
+}
+
+// §122 (Scott, Nov 29, 2026): Sep 19 catch-up for the case where the
+// original two-date §121 already fired before the three-date
+// correction shipped. Applies ONLY on that exact intermediate state
+// (17 rows, $340 / 17 tumblers: the §120 output plus Sep 12 + Sep 26,
+// every row $20 / qty 1 dated on its market date, no Sep 19 rows yet)
+// and adds Sep 19's two $20 rows, bringing the ledger to $380 / 19.
+// Any other state — including the §121 three-date result — no-ops.
+export async function addSeptember19TumblerCredit(sql) {
+  await ensureTumblerExpenseColumns(sql);
+  const work = async tx => {
+    const rows = await tx`select x.id, x.amount, x.tumbler_quantity, x.expense_date::text as expense_date, x.event_id, e.date::text as event_date, e.location_id from market.expenses x left join market.events e on e.id = x.event_id where lower(trim(x.category)) = 'tumbler credit' or lower(x.description) like '%tumbler credit%'`;
+    const total = rows.reduce((n, r) => n + Number(r.amount || 0), 0);
+    const qty = rows.reduce((n, r) => n + Number(r.tumbler_quantity || 0), 0);
+    if (rows.length !== 17 || total !== 34000 || qty !== 17) return { added: false };
+    const counts = new Map();
+    for (const r of rows) {
+      if (!r.event_id || !r.event_date) return { added: false };
+      if (Number(r.amount) !== TUMBLER_CREDIT_CENTS || Number(r.tumbler_quantity) !== 1) return { added: false };
+      if (dayKey(r.expense_date) !== r.event_date) return { added: false };
+      counts.set(r.event_date, (counts.get(r.event_date) || 0) + 1);
+    }
+    const expected = new Map(TUMBLER_FIX_PLAN.map(([day, cents]) => [day, cents / TUMBLER_CREDIT_CENTS]));
+    expected.set('2026-09-12', 2);
+    expected.set('2026-09-26', 2);
+    if (counts.size !== expected.size) return { added: false };
+    for (const [day, n] of expected) if (counts.get(day) !== n) return { added: false };
+    const anchor = rows.find(r => r.event_date === '2026-10-10');
+    if (!anchor || !anchor.location_id) return { added: false };
+    const found = await tx`select id, date from market.events where date = '2026-09-19' and location_id = ${anchor.location_id}`;
+    if (found.length !== 1) return { added: false };
+    await insertTumblerRows(tx, found[0], 2);
     return { added: true };
   };
   if (sql.begin) return sql.begin(work);

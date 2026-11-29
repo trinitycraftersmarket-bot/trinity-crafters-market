@@ -11,8 +11,8 @@
 // per tumbler, dated on the market date (server/tumbler-credit.mjs),
 // and the Tumbler Credit Report groups those rows back into one
 // line per market date.
-import { api, esc, nice, todayKey } from './api.js?v=20261129-121';
-import { printExpenseReport } from './print.js?v=20261129-121';
+import { api, esc, nice, todayKey } from './api.js?v=20261129-122';
+import { printExpenseReport } from './print.js?v=20261129-122';
 
 const usd = n => '$' + (Number(n || 0) / 100).toFixed(2);
 const dateKey = v => String(v || '').slice(0, 10);

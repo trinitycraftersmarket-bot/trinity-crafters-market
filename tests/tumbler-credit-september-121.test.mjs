@@ -55,7 +55,7 @@ async function totals(sql) {
   return { rows, n: rows.length, total: rows.reduce((n, r) => n + r.amount, 0), qty: rows.reduce((n, r) => n + r.tumbler_quantity, 0) };
 }
 
-test('§121 adds Sep 12 + Sep 26 on top of the §120 result: $340 / 17 tumblers, then never again', async () => {
+test('§121 adds Sep 12 + 19 + 26 on top of the §120 result: $380 / 19 tumblers, then never again', async () => {
   const { sql, events } = await seededDb();
   await seedWrongRows(sql, events);
   const fix = await fixTumblerCreditEntries(sql);
@@ -63,9 +63,9 @@ test('§121 adds Sep 12 + Sep 26 on top of the §120 result: $340 / 17 tumblers,
   const add = await addSeptemberTumblerCredits(sql);
   assert.equal(add.added, true);
   const t = await totals(sql);
-  assert.equal(t.n, 17);
-  assert.equal(t.total, 34000);
-  assert.equal(t.qty, 17);
+  assert.equal(t.n, 19);
+  assert.equal(t.total, 38000);
+  assert.equal(t.qty, 19);
   for (const [day, cents] of TUMBLER_SEPTEMBER_PLAN) {
     const mine = t.rows.filter(r => r.event_id === events[day].id);
     assert.equal(mine.length, cents / 2000, day);
@@ -75,7 +75,7 @@ test('§121 adds Sep 12 + Sep 26 on top of the §120 result: $340 / 17 tumblers,
   const again = await addSeptemberTumblerCredits(sql);
   assert.equal(again.added, false);
   const after = await totals(sql);
-  assert.equal(after.n, 17);
+  assert.equal(after.n, 19);
 });
 
 test('§121 does nothing before the §120 fix has run (wrong state untouched)', async () => {
