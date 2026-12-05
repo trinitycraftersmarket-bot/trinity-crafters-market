@@ -152,20 +152,25 @@ test('api: the three statement actions + email PDF attachment', async () => {
 
 test('directory: statement buttons for every vendor', async () => {
   const src = await read('public/v2/js/vendors.js');
-  assert.match(src, /data-act="statement-pdf"/, 'download button exists');
-  assert.match(src, /Download \$\{year\} statement/, 'download button is labelled with the year');
+  assert.match(src, /data-act="statement-pdf"/, 'statement button exists');
+  // §129: the button PRINTS (print dialogue) instead of downloading —
+  // the label and the data call changed with it; the email button and
+  // its source + id contract are unchanged.
+  assert.match(src, /Print \$\{year\} statement/, 'print button is labelled with the year');
   assert.doesNotMatch(src, /v\.source === 'application' \? `<button class="btn small ghost" data-act="statement"/,
     'the email statement button is no longer application-only');
   assert.match(src, /api\('vendor-statement-email', \{ source: v\.source, id: v\.id, year \}\)/,
     'the email button passes source + id for imported vendors');
-  assert.match(src, /api\('vendor-statement-pdf', \{ source: v\.source, id: v\.id, year \}\)/,
-    'the download button passes source + id');
+  assert.match(src, /api\('vendor-statement-data', \{ source: v\.source, id: v\.id, year \}\)/,
+    'the print button passes source + id (§129)');
 });
 
-test('vendor portal: own statement download', async () => {
+test('vendor portal: own statement print', async () => {
   const src = await read('public/v2/js/vendor.js');
-  assert.match(src, /Download my \$\{year\} statement/, 'portal button exists');
-  assert.match(src, /api\('vendor-statement-pdf', \{ year \}\)/, 'portal button calls the pdf action as self');
+  // §129: portal button prints via statement-data as self (was a
+  // vendor-statement-pdf download in §127).
+  assert.match(src, /Print my \$\{year\} statement/, 'portal button exists');
+  assert.match(src, /api\('vendor-statement-data', \{ year \}\)/, 'portal button calls the data action as self');
 });
 
 test('version stamp: moved to at least 20261204-127', async () => {

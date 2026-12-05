@@ -28,7 +28,10 @@ test('§128: the result renders counts, exceptions, Dec 19 flips, free days, sti
   assert.match(reports, /Dry run — nothing was written/);
 });
 
-test('§128: version stamp advanced to 20261204-128', () => {
-  assert.match(version, /20261204-128/);
+test('§128: version stamp advanced to at least 20261204-128', () => {
+  // §129 relaxed this from an exact pin (the standing fix): an exact
+  // stamp pin breaks on every later bump.
+  const m = version.match(/20261204-(\d+)/);
+  assert.ok(m && Number(m[1]) >= 128, 'stamp at or past 20261204-128');
   assert.ok(!reports.includes('20261204-127'), 'no stale 127 literals in reports.js');
 });

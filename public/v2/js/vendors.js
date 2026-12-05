@@ -5,8 +5,9 @@
 // profile, market dates and recorded payments). Writes go through
 // vendor-profile organizer-save / vendor-save / vendor-payment /
 // vendor-receipt, then the list is re-fetched and re-rendered (§1 rule 1).
-import { api, fn, esc, money, nice } from './api.js?v=20261204-128';
-import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261204-128';
+import { api, fn, esc, money, nice } from './api.js?v=20261204-129';
+import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261204-129';
+import { printStatement } from './print.js?v=20261204-129';
 
 let rows = null;          // vendor-list payload for this screen session
 let creditSources = null; // vendor-credit admin-sources: paid records a credit can be issued from
@@ -89,24 +90,15 @@ export function renderVendors(ctx, root) {
     } catch (e) { ctx.toast(e.message, true); }
   };
 
-  // §127 (Scott, Dec 4, 2026): save a {base64, filename} PDF payload
-  // as a file download — the same createObjectURL pattern the
-  // floor-plan image download uses (flooredit.js).
-  const downloadPdf = res => {
-    const bytes = Uint8Array.from(atob(res.base64), c => c.charCodeAt(0));
-    const href = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
-    const link = document.createElement('a');
-    link.href = href;
-    link.download = res.filename || 'statement.pdf';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(href), 4000);
-  };
-  const downloadStatement = async v => {
+  // §129 (Scott, Dec 4, 2026): the statement opens as a print sheet
+  // (print.js printStatement — the app's print-dialog path) instead
+  // of §127's file download: on Scott's phone the downloaded PDF
+  // landed nowhere findable, and the sheet's Print button opens the
+  // Android print dialog. The PDF itself still rides the email.
+  const printVendorStatement = async v => {
     try {
-      downloadPdf(await api('vendor-statement-pdf', { source: v.source, id: v.id, year }));
-      ctx.toast(year + ' statement downloaded for ' + (v.business || v.name) + '.');
+      const data = await api('vendor-statement-data', { source: v.source, id: v.id, year });
+      printStatement({ ...data, year });
     } catch (e) { ctx.toast(e.message, true); }
   };
 
@@ -207,7 +199,7 @@ export function renderVendors(ctx, root) {
         <button class="btn small" data-act="edit" data-id="${esc(v.id)}">Edit information</button>
         <button class="btn primary small" data-act="pay" data-id="${esc(v.id)}">Record payment</button>
         <button class="btn small ghost" data-act="statement" data-id="${esc(v.id)}">Email ${year} statement</button>
-        <button class="btn small ghost" data-act="statement-pdf" data-id="${esc(v.id)}">Download ${year} statement</button>
+        <button class="btn small ghost" data-act="statement-pdf" data-id="${esc(v.id)}">Print ${year} statement</button>
         <label class="checkline select-line"><input type="checkbox" data-select="${esc(v.id)}" ${selected.has(String(v.id)) ? 'checked' : ''}> Invite back</label>
       </div>
     </article>`;
@@ -400,7 +392,7 @@ export function renderVendors(ctx, root) {
       // (imported included), keyed by source + id — before §127 only
       // application vendors got the email button.
       else if (btn.dataset.act === 'statement') mutate(() => api('vendor-statement-email', { source: v.source, id: v.id, year }), year + ' statement emailed to vendor and organizer copy sent.');
-      else if (btn.dataset.act === 'statement-pdf') downloadStatement(v);
+      else if (btn.dataset.act === 'statement-pdf') printVendorStatement(v);
     });
     listEl.querySelectorAll('[data-disc]').forEach(btn => btn.onclick = () => {
       const v = findVendor(btn.dataset.id);

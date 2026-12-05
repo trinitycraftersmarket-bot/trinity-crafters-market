@@ -5,23 +5,15 @@
 // from fresh server payloads (mine / move-requests mine / vendor-credit
 // mine / public / vendor-profile get), and every mutation re-fetches
 // before re-rendering — no optimistic local copies.
-import { api, fn, esc, nice, money } from './api.js?v=20261204-128';
-import { renderVendorFloorPlan } from './floorplan.js?v=20261204-128';
+import { api, fn, esc, nice, money } from './api.js?v=20261204-129';
+import { renderVendorFloorPlan } from './floorplan.js?v=20261204-129';
+import { printStatement } from './print.js?v=20261204-129';
 
-// §127 (Scott, Dec 4, 2026): save a {base64, filename} PDF payload
-// as a file download — the same createObjectURL pattern the
-// floor-plan image download uses (flooredit.js).
-function downloadPdf(res) {
-  const bytes = Uint8Array.from(atob(res.base64), c => c.charCodeAt(0));
-  const href = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
-  const link = document.createElement('a');
-  link.href = href;
-  link.download = res.filename || 'statement.pdf';
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(href), 4000);
-}
+// §129 (Scott, Dec 4, 2026): the vendor's own statement opens as a
+// print sheet (print.js printStatement) instead of §127's file
+// download — the print dialogue is what Scott asked for, and the
+// sheet's Print button opens the device print dialog (save-as-PDF
+// included) on phones and desktops alike.
 
 const todayStr = () => new Date().toLocaleDateString('en-CA');
 const upcoming = r => String(r.date || '') >= todayStr();
@@ -147,19 +139,19 @@ export function renderVendorBookings(ctx, root) {
         ${(c.eligible_events || []).map(ev => (ev.spaces || []).map(sp => `<div class="vendor-actions"><span class="note">${esc(nice(ev.date))} — ${esc(ev.market_name || '')} · ${esc(sp.space)} ${money(sp.price)}</span><button type="button" class="btn small primary" data-redeem="${esc(c.id)}" data-event="${esc(ev.id)}" data-space="${esc(sp.space)}">Book with credit</button></div>`).join('')).join('') || '<p class="note">No upcoming dates this credit can book yet.</p>'}
       `).join('')}</section>` : ''}
     <section class="card"><h3 class="section-title">📄 Year-end statement</h3>
-      <p class="note">Your ${year} vendor payment statement (PDF) — every paid market date with its recorded payment, for your records.</p>
-      <div class="vendor-actions"><button type="button" class="btn small primary" id="v2-my-statement">Download my ${year} statement</button></div>
+      <p class="note">Your ${year} vendor payment statement — every paid market date with its recorded payment, for your records. Opens as a printable sheet.</p>
+      <div class="vendor-actions"><button type="button" class="btn small primary" id="v2-my-statement">Print my ${year} statement</button></div>
     </section>
     <div class="vendor-list">${upcomingRows.map(r => bookingCard(ctx, r)).join('') || '<div class="card empty-card">No upcoming bookings yet. Apply for a market date to get started.</div>'}</div>
     ${past.length ? `<h3 class="section-title">Past markets</h3><div class="vendor-list">${past.map(r => bookingCard(ctx, r)).join('')}</div>` : ''}`;
 
   const rerender = () => renderVendorBookings(ctx, root);
-  // §127: the vendor downloads their OWN statement — the server
+  // §127/§129: the vendor prints their OWN statement — the server
   // resolves the identity from the sign-in email, nothing to pass
   // but the year.
   const stmtBtn = root.querySelector('#v2-my-statement');
   if (stmtBtn) stmtBtn.onclick = async () => {
-    try { downloadPdf(await api('vendor-statement-pdf', { year })); ctx.toast(year + ' statement downloaded.'); }
+    try { printStatement({ ...(await api('vendor-statement-data', { year })), year }); }
     catch (e) { ctx.toast(e.message, true); }
   };
   root.querySelectorAll('[data-offer-accept]').forEach(b => b.onclick = async () => {
