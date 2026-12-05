@@ -56,6 +56,14 @@ test('§130: Tanya is out for August, September and Oct 24 — Oct 10 stays', ()
   assert.equal(out.length, 27 - 6, 'six market dates skipped');
 });
 
+test('§131: Tanya app rows on skip dates are removed from her statement', () => {
+  const tanya = { business: 'Simply Shanka', name: 'Tanya Stead', email: 'simplyshanka@gmail.com', regular: true };
+  const withApp = regularYearRows2026([row('2026-09-26', TRINITY, 4000), row('2026-10-10', TRINITY, 4000)], tanya);
+  assert.ok(!withApp.some(r => r.date === '2026-09-26'), 'her recorded Sep 26 row is off the statement per Scott ruling');
+  assert.ok(withApp.some(r => r.date === '2026-10-10'), 'Oct 10 stays');
+  assert.equal(withApp.length, 21, '27 frame lines minus her six skip dates');
+});
+
 test('§130: Sep 19 Holistic line for the trio only, at $40', () => {
   const pat = { business: "Pat's Potions", name: 'Pat Elalem', email: 'pat@example.com', regular: true };
   const michelle = { business: 'Verde Soap & Candle Co', name: 'Michelle Meunier', email: 'michelle@example.com', regular: true };

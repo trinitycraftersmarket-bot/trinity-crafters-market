@@ -160,13 +160,19 @@ const HOLISTIC_2026_0919 = '2026-09-19';
 
 export function regularYearRows2026(rows, vendor) {
   if (!vendor || vendor.regular !== true) return rows;
-  const src = rows || [];
   const day = r => rowDateKey(r);
+  const who = String(vendor.business || '') + ' ' + String(vendor.name || '') + ' ' + String(vendor.email || '');
+  const isTanya = /shanka/i.test(who) || /\btan(y|j)a\b/i.test(who);
+  // §131 (Scott, Dec 4, 2026): Tanya's skip dates come OFF her
+  // statement entirely — she has an app row on Sep 26 with a
+  // recorded payment, but Scott ruled she was not at the market
+  // in August or September, so those rows are filtered, not just
+  // never synthesized. (Verified live Dec 4, 9:07 PM: her first
+  // §130 statement showed Sep 26 at $40.)
+  const src = isTanya ? (rows || []).filter(r => !TANYA_SKIP_2026.has(day(r))) : (rows || []);
   const have = new Set(src.map(r => day(r) + '|' + (marketForLocation(r.location) || '')));
   const out = [...src];
   const synth = (date, location, amountCents) => ({ id: null, source: 'scott-ruled', event_id: null, date, dateLabel: date, location, space: 'inside', amountCents, flipped: false });
-  const who = String(vendor.business || '') + ' ' + String(vendor.name || '') + ' ' + String(vendor.email || '');
-  const isTanya = /shanka/i.test(who) || /\btan(y|j)a\b/i.test(who);
   for (const d of MARKET_DATES_2026.trinity) {
     if (isTanya && TANYA_SKIP_2026.has(d)) continue;
     if (have.has(d + '|trinity')) continue;
