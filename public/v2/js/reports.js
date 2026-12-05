@@ -10,13 +10,23 @@
 // transaction column, so its reconciliation total covers all money.
 // The per-date vendor/event report itself lives in Attendees — one
 // place per job, as everywhere else in v2.
-import { esc, nice, marketName } from './api.js?v=20261204-127';
-import { printTable } from './print.js?v=20261204-127';
+import { esc, nice, marketName, api } from './api.js?v=20261204-128';
+import { printTable } from './print.js?v=20261204-128';
 
 // The classic reports format money with cents; keep that exact format.
 const usd = n => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format((Number(n) || 0) / 100);
 
 let view = { eventId: '', method: '', q: '' };
+
+// §128 (Scott, Dec 4, 2026): the year-end reconciliation (§127's
+// vendor-statement-backfill action) gets its button here in Reports —
+// the action is admin-API-only and Scott runs everything from this
+// app, so the dry run and the apply both live behind taps, with the
+// full summary rendered in place (counts, exceptions, free days, the
+// Dec 19 ruling flips, still-missing dates, reference notes, and the
+// per-vendor totals). Module-level state so the result survives the
+// screen's other re-renders.
+let recon = { busy: false, result: null, error: '', arm: false };
 
 export function plRows(admin) {
   return (admin.allEvents || []).map(e => {
@@ -97,6 +107,43 @@ export function paymentReportRows(admin, filters = {}) {
 export function renderReports(ctx, root) {
   const admin = () => ctx.state.admin;
 
+  // §128: the reconciliation card + result rendering (see recon state).
+  function reconSectionHtml() {
+    const r = recon.result;
+    const list = (title, items, line) => items && items.length ? `<h4 class="section-title">${esc(title)} (${items.length})</h4><div class="tbl-wrap"><table class="tbl"><tbody>${items.map(x => `<tr><td>${line(x)}</td></tr>`).join('')}</tbody></table></div>` : '';
+    let body = '';
+    if (recon.busy) body = '<p class="note">Running the reconciliation…</p>';
+    else if (recon.error) body = `<p class="note"><strong>Could not run:</strong> ${esc(recon.error)}</p>`;
+    else if (r) {
+      body = `<div id="v2-recon-result">
+      <div class="stat-grid">
+        <div class="stat"><b>${r.paidDatesInYear}</b><span>Paid dates in ${r.year}</span></div>
+        <div class="stat"><b>${r.alreadyRecorded}</b><span>Already recorded</span></div>
+        <div class="stat"><b>${r.wouldRecord}</b><span>${r.applied ? 'Recorded by this run' : 'To record'}</span></div>
+        <div class="stat"><b>${(r.datesStillMissing || []).length}</b><span>Still missing a payment</span></div>
+      </div>
+      <p class="note"><strong>${r.vendorsCovered}</strong> vendors covered · <strong>${r.vendorsFullyReconciled}</strong> fully reconciled · <strong>${r.vendorsWithExceptions}</strong> with exceptions${r.applied ? ' · <strong>APPLIED — payments were recorded.</strong>' : ' · Dry run — nothing was written.'}</p>
+      ${list('Exceptions — recorded amounts that differ from the standard rate (never overwritten)', r.conflicts, x => `${esc(x.business || x.name || '')} · ${esc(nice(x.date))} · recorded ${usd(x.recordedCents)} vs expected ${usd(x.expectedCents)}`)}
+      ${list('Dec 19 — ruled paid by Scott', r.scottRuledPaidDec19, x => `${esc(x.business || x.name || '')} · ${esc(nice(x.date))} · ${usd(x.amountCents)}`)}
+      ${list('Ashley free days ($0)', r.freeDays, x => `${esc(x.business || x.name || '')} · ${esc(nice(x.date))}`)}
+      ${list('Still missing a payment', r.datesStillMissing, x => `${esc(x.business || x.name || '')} · ${esc(nice(x.date))} · ${esc(x.reason || '')}`)}
+      ${(r.referenceChecks || []).map(ref => `<h4 class="section-title">${esc(ref.vendor || 'Reference check')}</h4>${(ref.notes || []).map(n => `<p class="note">${esc(n)}</p>`).join('')}`).join('')}
+      <h4 class="section-title">Every vendor (${(r.byVendor || []).length})</h4>
+      <div class="tbl-wrap"><table class="tbl"><thead><tr><th>Vendor</th><th>Dates</th><th>Total</th></tr></thead><tbody>
+      ${(r.byVendor || []).map(v => `<tr><td>${esc(v.business || v.name || '')}${v.regular ? ' · Regular' : ''}</td><td>${v.dates}</td><td>${usd(v.totalCents)}</td></tr>`).join('')}
+      </tbody></table></div></div>`;
+    }
+    return `<section class="card">
+      <h3 class="section-title first">Year-end reconciliation — 2026</h3>
+      <p class="note">Records a payment on every 2026 vendor date at the standard rates (Trinity inside $45 / outside $30, Lutz inside $100 / outside $60, regulars $40 Trinity / $60 Lutz, Ashley's first date each month free). Amounts already recorded are never overwritten — differences come back as exceptions for you. Run the dry run first; it writes nothing.</p>
+      <div class="vendor-actions">
+        <button class="btn primary small" id="v2-rpt-recon-dry" ${recon.busy ? 'disabled' : ''}>Run dry run</button>
+        ${r && !r.applied && r.wouldRecord ? `<button class="btn small" id="v2-rpt-recon-apply">${recon.arm ? `Tap again to record ${r.wouldRecord} payments` : `Record ${r.wouldRecord} payments`}</button>` : ''}
+      </div>
+      ${body}
+    </section>`;
+  }
+
   function paymentRows() {
     return paymentReportRows(admin(), view);
   }
@@ -170,6 +217,7 @@ export function renderReports(ctx, root) {
         ${rows.map(x => `<tr><td>${x.paid_at ? esc(new Date(x.paid_at).toLocaleString('en-US', { timeZone: 'America/New_York' })) : '—'}</td><td>${esc(x.business || x.name || '')}</td><td>${usd(x.invoice_amount)}</td><td>${esc(x.payment_method || '')}</td><td>${esc(x.payment_reference || '—')}</td><td>${esc(x.approval_code || '—')}</td><td>${esc(x.card_last4 ? ((x.card_brand || 'Card') + ' •••• ' + x.card_last4) : '—')}</td><td>${esc(x.payment_processor_status || x.payment_status || '')}</td></tr>`).join('') || '<tr><td colspan="8">No payments match these filters.</td></tr>'}
       </tbody></table></div>
     </section>
+    ${reconSectionHtml()}
     <section class="card">
       <h3 class="section-title first">Event reports</h3>
       <p class="note">The per-date vendor list, spaces and the printable attendance sheet live in Attendees — pick the date there. Money for a single date is in the summary above.</p>
@@ -181,6 +229,22 @@ export function renderReports(ctx, root) {
     root.querySelector('#v2-rpt-method').onchange = e => { view.method = e.target.value; draw(); };
     const search = root.querySelector('#v2-rpt-search');
     search.oninput = () => { view.q = search.value.toLowerCase().trim(); draw(); const s2 = root.querySelector('#v2-rpt-search'); s2.focus(); s2.setSelectionRange(s2.value.length, s2.value.length); };
+    // §128: reconciliation run/apply. The dry run is the default and
+    // the only one-tap action; Apply needs the arm tap first.
+    const runRecon = async dry => {
+      recon.busy = true; recon.error = ''; if (dry) recon.arm = false;
+      draw();
+      try {
+        recon.result = await api('vendor-statement-backfill', { year: 2026, dry_run: dry });
+        if (!dry) ctx.toast('Reconciliation applied — payments recorded.');
+      } catch (e) { recon.error = e.message || 'Please try again.'; }
+      recon.busy = false;
+      draw();
+    };
+    const dryBtn = root.querySelector('#v2-rpt-recon-dry');
+    if (dryBtn) dryBtn.onclick = () => runRecon(true);
+    const applyBtn = root.querySelector('#v2-rpt-recon-apply');
+    if (applyBtn) applyBtn.onclick = () => { if (!recon.arm) { recon.arm = true; draw(); return; } recon.arm = false; runRecon(false); };
     root.querySelector('#v2-rpt-pl').onclick = () => { try { buildPL(); } catch (e) { ctx.toast(e.message, true); } };
     root.querySelector('#v2-rpt-ar').onclick = () => { try { buildAR(); } catch (e) { ctx.toast(e.message, true); } };
     root.querySelector('#v2-rpt-go-attendees').onclick = () => ctx.navigate('attendees', view.eventId ? { event: view.eventId } : {});

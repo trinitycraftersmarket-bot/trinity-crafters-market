@@ -168,7 +168,10 @@ test('vendor portal: own statement download', async () => {
   assert.match(src, /api\('vendor-statement-pdf', \{ year \}\)/, 'portal button calls the pdf action as self');
 });
 
-test('version stamp: moved to 20261204-127', async () => {
+test('version stamp: moved to at least 20261204-127', async () => {
+  // §128 relaxed this from an exact pin (same fix the §126 pin got in
+  // §127): an exact stamp pin breaks on every later bump.
   const v = await read('public/v2/js/version.js');
-  assert.match(v, /VERSION = '20261204-127'/);
+  const m = v.match(/VERSION = '20261204-(\d+)'/);
+  assert.ok(m && Number(m[1]) >= 127, 'stamp at or past 20261204-127');
 });
