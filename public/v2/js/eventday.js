@@ -5,10 +5,10 @@
 // that fresh data. This screen never edits a local copy of a row, so what
 // it shows is always what the server has — and it survives a reload,
 // because a reload does the same fetch.
-import { api, esc, money, nice, clock, marketName, isToday } from './api.js?v=20261204-125';
-import { attendeeRows, eventStats } from './data.js?v=20261204-125';
-import { renderSavedFloorPlan } from './floorplan.js?v=20261204-125';
-import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261204-125';
+import { api, esc, money, nice, clock, marketName, isToday } from './api.js?v=20261204-126';
+import { attendeeRows, eventStats } from './data.js?v=20261204-126';
+import { renderSavedFloorPlan } from './floorplan.js?v=20261204-126';
+import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261204-126';
 
 const INSP_LABEL = { not_inspected: 'Inspection: Pending', approved: 'Inspection: Approved', needs_correction: 'Needs correction', refused: 'Inspection: Refused' };
 const INSP_CLASS = { not_inspected: 'warn', approved: 'ok', needs_correction: 'bad', refused: 'bad' };
@@ -192,6 +192,35 @@ export function renderEventDay(ctx, root, params = {}) {
     };
   };
 
+  // §126 (Scott, Dec 4, 2026): a Cancel booking row on the Event
+  // Day More sheet. A vendor emailed the night before a market
+  // that she had Covid and could not come; the sheet offered
+  // inspection, no-show, warning and ban — but no plain cancel.
+  // Same flow as the Attendees screen's Cancel vendor: a reason
+  // is required (it goes in the vendor's email), the server
+  // releases the spot, stores the reason, emails the vendor the
+  // cancellation confirmation and offers the freed spot to the
+  // waitlist (the booking action's scanWaitlist).
+  const cancelSheet = row => {
+    ctx.openSheet(`
+      <h3 class="sheet-title">Cancel booking</h3>
+      <p><strong>${esc(row.business || row.name || 'Vendor')}</strong><br>${esc(nice(event.date))}</p>
+      <form id="v2-ed-cancel-form">
+        <label class="sheet-field">Reason for cancellation (included in the email)<textarea name="reason" rows="3" maxlength="2000" required placeholder="Example: Vendor is ill and cannot attend"></textarea></label>
+        <p class="note">Saving releases the space, stores the reason, emails the vendor a cancellation confirmation and offers the freed spot to the waitlist.</p>
+        <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Keep vendor</button><button class="btn danger">Cancel booking &amp; email confirmation</button></div>
+      </form>`);
+    ctx.sheetEl.querySelector('#v2-ed-cancel-form').onsubmit = e => {
+      e.preventDefault();
+      const reason = new FormData(e.target).get('reason');
+      ctx.closeSheet();
+      mutate(() => row.imported
+        ? api('imported-attendance', { id: row.id, state: 'remove', reason })
+        : api('booking', { id: row.id, status: 'cancelled', reason }),
+        'Vendor cancelled and cancellation email queued.');
+    };
+  };
+
   const moreSheet = row => {
     const insp = row.inspection_status;
     // §119: the Event Day More sheet carries the discipline rows and
@@ -208,6 +237,7 @@ export function renderEventDay(ctx, root, params = {}) {
         ${insp !== 'not_inspected' ? `<button class="menu-item" data-more-act="reset"><span><b>Reset inspection</b><span>Back to pending</span></span><span class="chev">›</span></button>` : ''}
         ${row.attendance !== 'no_show' ? `<button class="menu-item" data-more-act="no_show"><span><b>Mark no show</b><span>Vendor did not arrive</span></span><span class="chev">›</span></button>` : ''}
         ${row.attendance !== 'not_marked' ? `<button class="menu-item" data-more-act="clear"><span><b>Clear attendance</b><span>Neither checked in nor no show</span></span><span class="chev">›</span></button>` : ''}
+        <button class="menu-item" data-more-act="cancel"><span><b>Cancel booking</b><span>Releases the spot to the waitlist and emails the vendor</span></span><span class="chev">›</span></button>
         <button class="menu-item" data-more-act="warn"><span><b>Pack-up warning</b><span>Emails a written warning — stays on their account</span></span><span class="chev">›</span></button>
         ${ban
           ? `<button class="menu-item" data-more-act="unban"><span><b>Unban vendor</b><span>Lifts the ban — cancelled bookings are not restored</span></span><span class="chev">›</span></button>`
@@ -216,6 +246,7 @@ export function renderEventDay(ctx, root, params = {}) {
       ${warningsHistoryHtml(warns)}`);
     ctx.sheetEl.querySelectorAll('[data-more-act]').forEach(b => b.onclick = () => {
       const act = b.dataset.moreAct;
+      if (act === 'cancel') { cancelSheet(row); return; }
       if (act === 'warn') { warnSheet(ctx, row, { subtitle: nice(event.date), refresh: discRefresh }); return; }
       if (act === 'ban') { banSheet(ctx, row, { refresh: discRefresh }); return; }
       if (act === 'unban') { unbanSheet(ctx, row, ban, { refresh: discRefresh }); return; }

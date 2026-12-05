@@ -38,7 +38,8 @@ test('checkin card: the phone joins the contact line', async () => {
     'the Online Check-In card shows the phone beside name and email');
 });
 
-test('version stamp: 20261204-125', async () => {
+test('version stamp: moved past 20261129-124', async () => {
   const v = await read('public/v2/js/version.js');
-  assert.match(v, /VERSION = '20261204-125'/);
+  assert.match(v, /VERSION = '20261204-\d+'/);
+  assert.doesNotMatch(v, /20261129-124/);
 });
