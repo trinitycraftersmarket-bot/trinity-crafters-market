@@ -13,6 +13,7 @@ import {ensureHallway,hallwayFallbackSpace} from '../../server/hallway.mjs';
 import {vendorPaymentHistory,recordManualPayment,ensureVendorPaymentColumns} from '../../server/vendor-payments.mjs';
 import {logTumblerCredits,fixTumblerCreditEntries,addSeptemberTumblerCredits,addSeptember19TumblerCredit,topUpSeptemberTumblerCredits,logTumblerMade,deleteTumblerMade,listTumblerMade} from '../../server/tumbler-credit.mjs';
 import {pickAreaAttachment,allAreaAttachments,blockedRecipients} from '../../server/floorplan-mail.mjs';
+import {statementRateCents,marketForLocation,markFreeDays,buildStatementPdfBase64,statementFileName,statementEmailKey,freeDayVendor,bommeLeeStatementRows} from '../../server/statements.mjs';
 const paypalBase=()=>process.env.PAYPAL_ENV==='live'?'https://api-m.paypal.com':'https://api-m.sandbox.paypal.com';
 async function paypalToken(){
  if(!process.env.PAYPAL_CLIENT_ID||!process.env.PAYPAL_CLIENT_SECRET)throw Error('PayPal invoicing is not connected yet.');
@@ -165,6 +166,76 @@ function buildFloorPlanPdfBase64(event,insideRows,layout={}){
  return Buffer.from(pdf,'latin1').toString('base64');
 }
 const floorFileName=event=>String(event.market_name||event.title||'Crafters Market').replace(/[^a-z0-9]+/gi,'-').replace(/^-|-$/g,'')+'-Floor-Plan-'+marketDateOnly(event.date)+'.pdf';
+
+// §127 (Scott, Dec 4, 2026): year-end vendor statements + payment
+// reconciliation. A statement identity is the vendor's EMAIL — the
+// same key the directory and the 'mine' payload use — resolved
+// across BOTH record stores (applications + imported_attendees), so
+// imported vendors get statements too (before §127 the statement
+// email only ever read market.bookings for application vendors).
+// The rate math and the PDF live in server/statements.mjs.
+//
+// Scott-ruled paid date: Dec 19, 2026 counts as a PAID date for
+// every vendor in the reconciliation even where the app shows the
+// row with a cancelled status (Ken Miller, Tanya Stead) — EXCEPT
+// Bomme Lee, who is NOT attending Dec 19 (Scott, Dec 4, 8:22 PM)
+// and is excluded from the ruling entirely. Recording the payment
+// never un-cancels a row: attendance state is untouched, only the
+// payment fields are written.
+const STATEMENT_DEC19='2026-12-19';
+const statementBommeLee=(name,business)=>/bomme\s*lee/i.test(String(business||'')+' '+String(name||''));
+// Bomme Lee's statement rows are Scott's ruled set, not the raw
+// app rows (server/statements.mjs bommeLeeStatementRows — final
+// ruling Dec 4, 8:27 PM: five Trinity dates at $45 + Apr 18
+// Holistic $50 + July Lutz $175 + Nov 28 Lutz $100 = $550).
+// dateLabel is re-derived here so synthesized lines label exactly
+// like real rows.
+const bommeStatementRows=rows=>bommeLeeStatementRows(rows).map(r=>({...r,dateLabel:marketDateLabel(r.date)}));
+async function resolveStatementVendor(sql,seedEmail){
+ const emailKey=statementEmailKey(seedEmail);
+ if(!emailKey)throw Error('Vendor does not have an email address.');
+ const [app]=await sql`select name,business,email,billing_address from market.applications where lower(trim(email))=${emailKey} order by created_at desc limit 1`;
+ const [imp]=await sql`select name,coalesce(nullif(business,''),name) business,email from market.imported_attendees where lower(trim(both ' ,' from email))=${emailKey} order by created_at desc limit 1`;
+ const [prof]=await sql`select name,business from market.vendor_profiles where email=${emailKey} limit 1`;
+ const regular=await isRegularVendor(sql,{email:emailKey});
+ const name=app?.name||imp?.name||prof?.name||'';
+ return {business:app?.business||imp?.business||prof?.business||name,name,email:emailKey,regular,billing_address:app?.billing_address||null};
+}
+// One vendor's paid rows for a year, both stores, twin-deduped per
+// event + space exactly like server/vendor-payments.mjs (a booking
+// and an imported row for the same vendor/event/space are ONE
+// booth — the booking wins). Amounts are the RECORDED amounts, so a
+// statement generated after the §127 backfill shows a payment on
+// every date line.
+async function loadStatementRows(sql,emailKey,year){
+ const dec19=year===2026?STATEMENT_DEC19:'';
+ const bookings=await sql`select b.id,'booking'::text source,b.event_id,lower(b.space) space,b.price amount,(b.status='cancelled') flipped,e.date,l.name location from market.bookings b join market.applications a on a.id=b.application_id join market.events e on e.id=b.event_id join market.locations l on l.id=e.location_id where lower(trim(a.email))=${emailKey} and extract(year from e.date)=${year} and (b.status='paid' or (b.status='cancelled' and to_char(e.date,'YYYY-MM-DD')=${dec19}))`;
+ const imported=await sql`select i.id,'imported'::text source,i.event_id,lower(trim(i.space)) space,i.invoice_amount amount,coalesce(i.cancelled,false) flipped,e.date,l.name location from market.imported_attendees i join market.events e on e.id=i.event_id join market.locations l on l.id=e.location_id where lower(trim(both ' ,' from i.email))=${emailKey} and extract(year from e.date)=${year} and i.payment_status='paid' and (not coalesce(i.cancelled,false) or to_char(e.date,'YYYY-MM-DD')=${dec19})`;
+ const byKey=new Map();
+ for(const r of [...imported,...bookings]){
+  const k=String(r.event_id)+'|'+String(r.space||'');
+  const old=byKey.get(k);
+  if(!old||(old.source==='imported'&&r.source==='booking'))byKey.set(k,r);
+ }
+ return [...byKey.values()].sort((a,b)=>String(a.date).localeCompare(String(b.date))).map(r=>({id:r.id,source:r.source,event_id:r.event_id,date:marketDateOnly(r.date),dateLabel:marketDateLabel(r.date),location:r.location,space:r.space,amountCents:Number(r.amount||0),flipped:!!r.flipped}));
+}
+// Admin statement target: {source:'application', id} seeds from
+// market.applications, {source:'imported'|'pdf', id} from
+// market.imported_attendees (the legacy {application_id} body is
+// still accepted); the identity is then resolved by email across
+// both stores. A non-admin caller always gets their OWN statement.
+async function statementTarget(sql,u,p){
+ if(u.admin&&(p.source||p.id||p.application_id)){
+  const id=p.id||p.application_id;
+  if(p.source==='application'){
+   const [a]=await sql`select email from market.applications where id=${id}`;if(!a)throw Error('Vendor not found.');
+   return resolveStatementVendor(sql,a.email);
+  }
+  const [i]=await sql`select email from market.imported_attendees where id=${id}`;if(!i)throw Error('Vendor not found.');
+  return resolveStatementVendor(sql,i.email);
+ }
+ return resolveStatementVendor(sql,u.email);
+}
 
 const MANAGER_PERMISSION_KEYS=['applications','attendees','waitlist','shopper_rsvps','vendor_messages','live_chat','floor_plans'];
 const DEFAULT_MANAGER_PERMISSIONS=['applications','attendees','waitlist','shopper_rsvps','vendor_messages'];
@@ -467,6 +538,28 @@ ${description}`;
   // the rows themselves stay imported — counts/twins are unaffected.
   if(imported.length){try{const claim=await claimImported(sql,u);if(claim.matched)for(const r of imported)r.profile_linked=true;}catch(e){console.error('Imported claiming failed; bookings load unaffected',e);}}
   return json([...regular,...imported].sort((a,b)=>String(a.date).localeCompare(String(b.date))));
+ }
+ // §127 (Scott, Dec 4, 2026): year-end statement data + branded PDF.
+ // These two actions sit BEFORE the staff gate on purpose: a signed-in
+ // vendor may pull their OWN statement (identity email match, the same
+ // rule as 'mine' above); an admin may pull any vendor's by
+ // {source, id}. statementTarget enforces the split — a non-admin's
+ // source/id input is ignored, never trusted.
+ if(action==='vendor-statement-data'&&req.method==='POST'){
+  const p=await req.json().catch(()=>({})),year=Number(p.year)||new Date().getFullYear();
+  const vendor=await statementTarget(sql,u,p);
+  let rows=await loadStatementRows(sql,vendor.email,year);
+  // Bomme Lee's statement is Scott's ruled set (§127).
+  if(statementBommeLee(vendor.name,vendor.business))rows=bommeStatementRows(rows);
+  return json({vendor:{business:vendor.business,name:vendor.name,email:vendor.email,regular:vendor.regular},rows,totalCents:rows.reduce((n,r)=>n+r.amountCents,0)});
+ }
+ if(action==='vendor-statement-pdf'&&req.method==='POST'){
+  const p=await req.json().catch(()=>({})),year=Number(p.year)||new Date().getFullYear();
+  const vendor=await statementTarget(sql,u,p);
+  let rows=await loadStatementRows(sql,vendor.email,year);
+  if(statementBommeLee(vendor.name,vendor.business))rows=bommeStatementRows(rows);
+  const totalCents=rows.reduce((n,r)=>n+r.amountCents,0);
+  return json({base64:buildStatementPdfBase64({vendor,rows,year,totalCents}),filename:statementFileName(vendor,year)});
  }
  if(action==='vendor-setup-checkin'&&req.method==='POST'){
   const p=await req.json(),allowed=['08:15','08:30','08:45','09:00'];if(!allowed.includes(p.arrival_time))throw Error('Choose an available setup arrival time.');const tables=Number(p.tables);if(![1,2].includes(tables))throw Error('Choose how many tables you are bringing: 1 or 2.');
@@ -1193,15 +1286,148 @@ trinitycraftersmarket@gmail.com`;
  }
  if(action==='vendor-statement-email'){
   if(!u.admin)return json({error:'Organizer access only'},403);
-  const [v]=await sql`select id,name,business,email,billing_address from market.applications where id=${p.application_id}`;if(!v)throw Error('Vendor not found.');
-  const year=Number(p.year),items=await sql`select e.date,b.price,b.space,b.payment_method from market.bookings b join market.events e on e.id=b.event_id where b.application_id=${v.id} and b.status='paid' and extract(year from e.date)=${year} order by e.date`;
-  const total=items.reduce((n,x)=>n+Number(x.price||0),0);
-  const itemLines=items.map(x=>marketDateLabel(x.date)+' — $'+(Number(x.price||0)/100).toFixed(2)+' — '+(x.space||'')).join('\n');
+  // §127 (Scott, Dec 4, 2026): the statement now resolves the vendor
+  // identity by email across BOTH record stores (imported vendors
+  // included — before §127 this action only ever read market.bookings
+  // for one application), keeps the plain-text body, and attaches the
+  // branded statement PDF (server/statements.mjs) to the vendor email
+  // and the organizer CC copy.
+  const year=Number(p.year)||new Date().getFullYear();
+  const v=await statementTarget(sql,u,p);
+  let items=await loadStatementRows(sql,v.email,year);
+  if(statementBommeLee(v.name,v.business))items=bommeStatementRows(items);
+  const total=items.reduce((n,x)=>n+x.amountCents,0);
+  const itemLines=items.map(x=>x.dateLabel+' — $'+(x.amountCents/100).toFixed(2)+' — '+(x.space||'')).join('\n');
   const body=`TRINITY CRAFTERS MARKET\nYEAR-END VENDOR PAYMENT STATEMENT — ${year}\n\nVendor: ${v.business||v.name}\nContact: ${v.name}\n${v.billing_address?'Billing address: '+v.billing_address+'\n':''}\nMarket dates:\n${itemLines}\n\nTotal recorded paid bookings: $${(total/100).toFixed(2)}\n\nThis statement summarizes payments recorded by Trinity Crafters Market and is provided for recordkeeping. It is not tax advice or an IRS tax form.\n\nTrinity Crafters Market\ntrinitycraftersmarket@gmail.com`;
-  let statementMail;await sql.begin(async tx=>{statementMail=await queue(tx,v.email,`Trinity Crafters Market ${year} Year-End Statement`,body);await queue(tx,'trinitycraftersmarket@gmail.com','CC COPY — '+year+' Statement — '+(v.business||v.name),body);});await flushMail();let [delivery]=await sql`select sent_at,error from market.outbox where id=${statementMail.id}`;for(let n=0;n<3&&!delivery?.sent_at&&!delivery?.error;n++){await flushMail();[delivery]=await sql`select sent_at,error from market.outbox where id=${statementMail.id}`;}
+  const attachments=[{filename:statementFileName(v,year),content:buildStatementPdfBase64({vendor:v,rows:items,year,totalCents:total})}];
+  let statementMail;await sql.begin(async tx=>{statementMail=await queue(tx,v.email,`Trinity Crafters Market ${year} Year-End Statement`,body,null,attachments);await queue(tx,'trinitycraftersmarket@gmail.com','CC COPY — '+year+' Statement — '+(v.business||v.name),body,null,attachments);});await flushMail();let [delivery]=await sql`select sent_at,error from market.outbox where id=${statementMail.id}`;for(let n=0;n<3&&!delivery?.sent_at&&!delivery?.error;n++){await flushMail();[delivery]=await sql`select sent_at,error from market.outbox where id=${statementMail.id}`;}
   // §53/§40: confirm only this send before claiming success.
   if(!delivery?.sent_at)throw Error(delivery?.error?('Statement email was not sent: '+delivery.error):'Statement email was not sent: the mail service did not confirm delivery.');
   return json({ok:true,email_delivery:{sent:true,sent_at:delivery.sent_at,error:null}});
+ }
+ if(action==='vendor-statement-backfill'){
+  if(!u.admin)return json({error:'Organizer access only'},403);
+  // §127 (Scott, Dec 4, 2026): the year-end reconciliation — "Every
+  // date for 2026 should have a payment recorded to the account" and
+  // "We are reconciliation for everyone" (all vendors, not just the
+  // regulars). For every PAID row in the year whose recorded amount
+  // is missing, record the standard rate (server/statements.mjs):
+  // imported rows get the full vendor-payment write (invoice_amount,
+  // payment_status 'paid', payment_method 'Invoice', paid_at = the
+  // event date, payment_recorded_at/by stamped); bookings get price
+  // (+ paid_at when null). Rows already carrying the standard amount
+  // are alreadyRecorded and never rewritten, so the action is
+  // idempotent and re-runnable when Scott supplies Jan–Sep
+  // attendance. Rows carrying a DIFFERENT non-zero amount are
+  // reconciliation exceptions (conflicts): reported, never
+  // overwritten — Scott reviews them himself. Dec 19, 2026 counts as
+  // paid even on cancelled rows (Scott's ruling), except Bomme Lee,
+  // who is not attending Dec 19. No vendor_payments ledger rows are
+  // created: the row-level record is what statements read, and a
+  // ledger insert would double-count the directory's payment totals.
+  const year=Number(p.year)||new Date().getFullYear(),dryRun=p.dry_run!==false;
+  const dec19=year===2026?STATEMENT_DEC19:'';
+  const bookingRows=await sql`select b.id,'booking'::text source,b.event_id,lower(b.space) space,b.price amount,(b.status='cancelled') flipped,e.date,l.name location,a.email,a.business,a.name from market.bookings b join market.applications a on a.id=b.application_id join market.events e on e.id=b.event_id join market.locations l on l.id=e.location_id where extract(year from e.date)=${year} and (b.status='paid' or (b.status='cancelled' and to_char(e.date,'YYYY-MM-DD')=${dec19}))`;
+  const importedRows=await sql`select i.id,'imported'::text source,i.event_id,lower(trim(i.space)) space,i.invoice_amount amount,coalesce(i.cancelled,false) flipped,e.date,l.name location,i.email,coalesce(nullif(i.business,''),i.name) business,i.name from market.imported_attendees i join market.events e on e.id=i.event_id join market.locations l on l.id=e.location_id where extract(year from e.date)=${year} and ((i.payment_status='paid' and not coalesce(i.cancelled,false)) or (coalesce(i.cancelled,false) and to_char(e.date,'YYYY-MM-DD')=${dec19}))`;
+  const regularKeys=new Set();
+  for(const r of await sql`select email from market.applications where regular_vendor`)regularKeys.add(statementEmailKey(r.email));
+  for(const r of await sql`select email from market.vendor_profiles where regular_vendor`)regularKeys.add(statementEmailKey(r.email));
+  // Group every paid row under its vendor identity (email key; the
+  // directory's name fallback for email-less imported rows), with
+  // the event + space twin dedupe (booking wins) applied per vendor.
+  const groups=new Map();
+  for(const r of [...importedRows,...bookingRows]){
+   const emailKey=statementEmailKey(r.email);
+   const gk=emailKey||('name:'+String(r.business||r.name||'').trim().toLowerCase());
+   if(!groups.has(gk))groups.set(gk,{key:gk,email:emailKey,business:r.business||r.name||'',name:r.name||'',regular:regularKeys.has(emailKey),rows:new Map()});
+   const g=groups.get(gk),k=String(r.event_id)+'|'+String(r.space||'');
+   const old=g.rows.get(k);
+   if(!old||(old.source==='imported'&&r.source==='booking'))g.rows.set(k,{...r,date:marketDateOnly(r.date),amountCents:Number(r.amount||0)});
+  }
+  const summary={ok:true,year,applied:!dryRun,paidDatesInYear:0,alreadyRecorded:0,wouldRecord:0,conflicts:[],freeDays:[],scottRuledPaidDec19:[],datesStillMissing:[],byVendor:[],vendorsCovered:0,vendorsFullyReconciled:0,vendorsWithExceptions:0,referenceChecks:[]};
+  const writes=[];
+  for(const g of groups.values()){
+   let rows=[...g.rows.values()].sort((a,b)=>String(a.date).localeCompare(String(b.date)));
+   const bomme=statementBommeLee(g.name,g.business);
+   // Bomme Lee is excluded from the Dec 19 ruling: her flipped
+   // Dec 19 rows are not paid dates at all (§127, Scott Dec 4).
+   if(bomme)rows=rows.filter(r=>!(r.flipped&&r.date===dec19));
+   if(!rows.length)continue;
+   // Ashley's free days: first attended date of each month is $0.
+   const freeIds=new Set();
+   if(freeDayVendor(g.email))for(const r of markFreeDays(rows.map(r=>({id:r.id,date:r.date,amountCents:r.amountCents}))))if(r.free)freeIds.add(String(r.id));
+   let dates=0,totalCents=0,exceptions=0;
+   for(const r of rows){
+    dates++;summary.paidDatesInYear++;
+    const market=marketForLocation(r.location);
+    let expected=freeIds.has(String(r.id))?0:statementRateCents({market,space:r.space,regular:g.regular});
+    // Bomme Lee's Apr 18 Spring Holistic row is Scott-confirmed at
+    // $50 (paid by card through his store, order confirmations found
+    // Dec 4) — that figure, not the $45 standard rate, is her
+    // expected amount for the date.
+    if(bomme&&r.date==='2026-04-18')expected=5000;
+    const entry={vendor:g.business,business:g.business,name:g.name,email:g.email,date:r.date,source:r.source};
+    if(r.flipped&&r.date===dec19)summary.scottRuledPaidDec19.push({...entry,amountCents:expected});
+    if(freeIds.has(String(r.id)))summary.freeDays.push({...entry,amountCents:0});
+    // Bomme Lee's July rows are covered by Scott's combined $175
+    // figure (her Trinity date + the Lutz Christmas-in-July
+    // weekend) — never auto-recorded per-date; her reference entry
+    // below carries the detail.
+    if(bomme&&r.date.startsWith('2026-07'))continue;
+    if(expected==null){summary.datesStillMissing.push({...entry,reason:'Venue "'+(r.location||'')+'" matches no standard rate (not Hampton Inn / Hilton Garden Inn).'});exceptions++;totalCents+=r.amountCents;continue;}
+    if(r.amountCents===expected){summary.alreadyRecorded++;totalCents+=r.amountCents;}
+    else if(r.amountCents===0){summary.wouldRecord++;totalCents+=expected;writes.push({row:r,expected});}
+    else{summary.conflicts.push({...entry,recordedCents:r.amountCents,expectedCents:expected});exceptions++;totalCents+=r.amountCents;}
+   }
+   summary.byVendor.push({business:g.business,name:g.name,email:g.email,regular:g.regular,dates,totalCents});
+   summary.vendorsCovered++;
+   if(exceptions)summary.vendorsWithExceptions++;else summary.vendorsFullyReconciled++;
+   // Bomme Lee reference check (Scott, Dec 4 — FINAL ruling 8:27 PM):
+   // informational only. Her set is closed: "She only came for the
+   // dates listed" — Trinity Mar 14, May 9, Jun 6, Aug 15, Sep 12 at
+   // $45 Inside (found store orders, paid via Stripe; one subtotal
+   // reads $225.00 = 5 x $45) + Apr 18 Spring Holistic $50 + July
+   // Lutz $175 + Nov 28 Lutz $100 = $550, and the July/November Lutz
+   // figures STAND as statement lines ("Just add them cause she did
+   // pay for both Lutz events"). No per-month fill anywhere; the two
+   // cropped $45 order lines are NOT additional dates. App rows
+   // beyond the ruled set are listed here as exceptions — her
+   // statement carries only the ruled lines (bommeLeeStatementRows).
+   if(bomme){
+    const ruledDates=['2026-03-14','2026-05-09','2026-06-06','2026-08-15','2026-09-12'];
+    const ref={vendor:'Bomme Lee',business:g.business,email:g.email,expected:{trinityDates:ruledDates,trinityPerDateCents:4500,springHolisticCents:5000,springHolisticDate:'2026-04-18',julyLutzCents:17500,novemberLutzCents:10000,novemberDate:'2026-11-28',totalCents:55000},rows:rows.map(r=>({date:r.date,location:r.location,market:marketForLocation(r.location),amountCents:r.amountCents})),julyRecordedCents:0,novemberRecordedCents:0,notes:[]};
+    const byDate=new Map(ref.rows.map(r=>[r.date,r]));
+    for(const d of ruledDates){
+     const r=byDate.get(d);
+     if(!r)ref.notes.push(d+': confirmed by a found order ($45.00 Trinity, Inside) but no app row exists — her statement carries the ruled $45.00 line regardless.');
+     else if(r.amountCents!==4500)ref.notes.push(d+': recorded $'+(r.amountCents/100).toFixed(2)+' vs the found order\u2019s $45.00.');
+    }
+    const hol=byDate.get('2026-04-18');
+    ref.notes.push(hol?('2026-04-18 Spring Back to Our Roots Holistic Event: recorded $'+(hol.amountCents/100).toFixed(2)+' — Scott-confirmed at $50.00, paid by card through his store.'):'2026-04-18 Spring Back to Our Roots Holistic Event: Scott-confirmed $50.00 (paid by card through his store) but no app row exists — her statement carries the ruled $50.00 line regardless.');
+    for(const r of ref.rows){
+     if(ruledDates.includes(r.date)||r.date==='2026-04-18'||r.date==='2026-11-28'||r.date.startsWith('2026-07'))continue;
+     ref.notes.push(r.date+': app row ('+(r.location||'unknown venue')+') $'+(r.amountCents/100).toFixed(2)+' — outside Scott\u2019s ruled set for Bomme Lee; excluded from her statement lines.');
+    }
+    const july=ref.rows.filter(r=>r.date.startsWith('2026-07'));ref.julyRecordedCents=july.reduce((n,r)=>n+r.amountCents,0);
+    ref.notes.push('July: Scott ruled the $175.00 Lutz figure STANDS as one combined statement line (she paid for both Lutz events; the app rows currently total $'+(ref.julyRecordedCents/100).toFixed(2)+' and are not auto-recorded per-date).');
+    const nov=ref.rows.filter(r=>r.date.startsWith('2026-11'));ref.novemberRecordedCents=nov.reduce((n,r)=>n+r.amountCents,0);
+    ref.notes.push('November: Scott ruled the $100.00 Nov 28 Lutz figure STANDS as a statement line (rows currently total $'+(ref.novemberRecordedCents/100).toFixed(2)+'; $100.00 is also the standard Lutz inside rate).');
+    ref.notes.push('The 2 cropped $45.00 order lines in Scott\u2019s screenshots are NOT additional dates (Scott, Dec 4) — disregarded. Dec 19 is excluded: she is not attending.');
+    summary.referenceChecks.push(ref);
+   }
+  }
+  summary.byVendor.sort((a,b)=>String(a.business).localeCompare(String(b.business)));
+  if(!dryRun&&writes.length){
+   await sql.begin(async tx=>{
+    for(const w of writes){
+     const paidAt=w.row.date+'T12:00:00.000Z';
+     if(w.row.source==='imported')await tx`update market.imported_attendees set invoice_amount=${w.expected},payment_status='paid',payment_method='Invoice',paid_at=${paidAt},payment_recorded_at=now(),payment_recorded_by=${u.email} where id=${w.row.id}`;
+     else await tx`update market.bookings set price=${w.expected},paid_at=coalesce(paid_at,${paidAt}) where id=${w.row.id}`;
+    }
+    await audit(tx,u,'vendor statement backfill',{year,recorded:writes.length,already_recorded:summary.alreadyRecorded,conflicts:summary.conflicts.length,free_days:summary.freeDays.length,scott_ruled_dec19:summary.scottRuledPaidDec19.length,still_missing:summary.datesStillMissing.length});
+   });
+  }
+  return json(summary);
  }
  if(action==='floor-area-plans-save')return await saveAreaPlans(sql,p,u);
  if(action==='floor-area-plans-delete')return await deleteAreaPlan(sql,p,u);

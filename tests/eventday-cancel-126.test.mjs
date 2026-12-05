@@ -48,5 +48,9 @@ test('eventday cancel sheet: reason required, same server calls as the Attendees
 
 test('version stamp: 20261204-126', async () => {
   const v = await read('public/v2/js/version.js');
-  assert.match(v, /VERSION = '20261204-126'/);
+  // §127: relaxed from an exact pin to at-least, the §125 style —
+  // an exact pin breaks on every later stamp bump; this still
+  // proves the §126 stamp landed.
+  const n = Number((v.match(/VERSION = '20261204-(\d+)'/) || [])[1]);
+  assert.ok(n >= 126, 'the §126 stamp (or a later one) is in place');
 });
