@@ -5,10 +5,10 @@
 // that fresh data. This screen never edits a local copy of a row, so what
 // it shows is always what the server has — and it survives a reload,
 // because a reload does the same fetch.
-import { api, esc, money, nice, clock, marketName, isToday } from './api.js?v=20261129-124';
-import { attendeeRows, eventStats } from './data.js?v=20261129-124';
-import { renderSavedFloorPlan } from './floorplan.js?v=20261129-124';
-import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261129-124';
+import { api, esc, money, nice, clock, marketName, isToday } from './api.js?v=20261204-125';
+import { attendeeRows, eventStats } from './data.js?v=20261204-125';
+import { renderSavedFloorPlan } from './floorplan.js?v=20261204-125';
+import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261204-125';
 
 const INSP_LABEL = { not_inspected: 'Inspection: Pending', approved: 'Inspection: Approved', needs_correction: 'Needs correction', refused: 'Inspection: Refused' };
 const INSP_CLASS = { not_inspected: 'warn', approved: 'ok', needs_correction: 'bad', refused: 'bad' };
@@ -41,11 +41,18 @@ function cardHtml(r, admin) {
   const approved = insp === 'approved';
   // §119 (Scott, Nov 28, 2026): every vendor card, everywhere — the
   // Event Day card carries the banned/warnings chips too.
+  // §125 (Scott, Dec 4, 2026): the card also carries the vendor's
+  // email + phone and their spot — a vendor emailed the market
+  // address under a bare surname ("Welderman") the night before a
+  // market and Scott could not tell who it was from this card.
+  // The search already matched email/phone; now the card shows
+  // them too, and the search box says so.
   const warns = warningsFor(admin, r), ban = banFor(admin, r);
   return `<article class="card vendor" data-row="${esc(r.id)}">
     <div class="vendor-top">
       <div><h3>${esc(r.business || r.name || 'Vendor')}</h3>
-      <div class="contact">${esc(r.name || '')}${r.category ? ' · ' + esc(r.category) : ''}</div></div>
+      <div class="contact">${esc(r.name || '')}${r.category ? ' · ' + esc(r.category) : ''}${r.space ? ' · ' + esc(r.space) : ''}</div>
+      ${(r.email || r.phone) ? `<div class="contact">${esc(r.email || '')}${r.email && r.phone ? ' · ' : ''}${esc(r.phone || '')}</div>` : ''}</div>
       <span class="badge ${r.spaceNorm === 'outdoor' ? 'outside' : r.spaceNorm === 'hallway' ? 'hallway' : 'inside'}">${r.spaceNorm === 'outdoor' ? 'OUTSIDE' : r.spaceNorm === 'hallway' ? 'HALLWAY' : 'INSIDE'}</span>
     </div>
     <div class="chips">
@@ -89,7 +96,7 @@ export function renderEventDay(ctx, root, params = {}) {
     <label class="picker-label">Market date
       <select id="v2-event-picker" class="picker">${events.map(e => `<option value="${esc(e.id)}" ${String(e.id) === String(event.id) ? 'selected' : ''}>${esc(nice(e.date))} — ${esc(marketName(e))}</option>`).join('')}</select>
     </label>
-    <div class="search"><input id="v2-search" type="search" placeholder="Search business or name…" autocomplete="off" value="${esc(view.q)}"></div>
+    <div class="search"><input id="v2-search" type="search" placeholder="Search business, name, email or phone…" autocomplete="off" value="${esc(view.q)}"></div>
     <div class="filters" role="group" aria-label="Filter attendees">
       ${[['all', 'All'], ['pending', 'Inspection pending'], ['unpaid', 'Unpaid'], ['inside', 'Inside'], ['outside', 'Outside']].map(([k, t]) => `<button class="chip-btn ${view.filter === k ? 'active' : ''}" data-filter="${k}">${t}</button>`).join('')}
     </div>
