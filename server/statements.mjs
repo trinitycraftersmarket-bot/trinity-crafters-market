@@ -132,6 +132,73 @@ export function bommeLeeStatementRows(rows) {
   return out.sort((a, b) => String(a.date).localeCompare(String(b.date)));
 }
 
+// §130 (Scott, Dec 4, 2026, 9:00 PM): the flagged regulars are
+// recorded for EVERY 2026 market date — Scott's standing direction
+// ("record the regular vendors plus Bomme Lee for ALL the dates in
+// 2026"). The app's own records start Sep 19, 2026, so the earlier
+// dates are synthesized here at the regular rate (Trinity $40,
+// Lutz $60), the same scott-ruled mechanism as Bomme Lee's lines:
+// app rows always win (recorded amounts are never touched) and a
+// synthesized line fills only a date the app has no row for.
+// Scott's exceptions:
+//  - Tanya Stead (Simply Shanka): NOT August, NOT September, and
+//    she missed one October date — Oct 10 attended, Oct 24 not.
+//  - Sep 19 was the Holistic Event, not a market: only Pat,
+//    Ashley and Michelle attended — a $40 line for those three.
+//  - Ashley's free day: exactly one per month. Where the recorded
+//    ledger already placed the month's free day (Sep 26 in the
+//    app-era recording), that placement stands; otherwise the
+//    month's first synthesized date is her free day ($0).
+// Lutz Jul 11 stands for the whole Christmas-in-July weekend
+// (Jul 11-12): one fee per vendor for the weekend.
+export const MARKET_DATES_2026 = {
+  trinity: ['2026-01-03', '2026-01-17', '2026-01-31', '2026-02-07', '2026-02-28', '2026-03-14', '2026-03-28', '2026-04-11', '2026-04-25', '2026-05-09', '2026-05-23', '2026-06-06', '2026-06-20', '2026-07-18', '2026-08-01', '2026-08-15', '2026-08-29', '2026-09-12', '2026-09-26', '2026-10-10', '2026-10-24', '2026-11-07', '2026-11-21', '2026-12-05', '2026-12-19'],
+  lutz: ['2026-07-11', '2026-11-28'],
+};
+const TANYA_SKIP_2026 = new Set(['2026-08-01', '2026-08-15', '2026-08-29', '2026-09-12', '2026-09-26', '2026-10-24']);
+const HOLISTIC_2026_0919 = '2026-09-19';
+
+export function regularYearRows2026(rows, vendor) {
+  if (!vendor || vendor.regular !== true) return rows;
+  const src = rows || [];
+  const day = r => rowDateKey(r);
+  const have = new Set(src.map(r => day(r) + '|' + (marketForLocation(r.location) || '')));
+  const out = [...src];
+  const synth = (date, location, amountCents) => ({ id: null, source: 'scott-ruled', event_id: null, date, dateLabel: date, location, space: 'inside', amountCents, flipped: false });
+  const who = String(vendor.business || '') + ' ' + String(vendor.name || '') + ' ' + String(vendor.email || '');
+  const isTanya = /shanka/i.test(who) || /\btan(y|j)a\b/i.test(who);
+  for (const d of MARKET_DATES_2026.trinity) {
+    if (isTanya && TANYA_SKIP_2026.has(d)) continue;
+    if (have.has(d + '|trinity')) continue;
+    out.push(synth(d, 'Hampton Inn Odessa Trinity', 4000));
+  }
+  for (const d of MARKET_DATES_2026.lutz) {
+    if (have.has(d + '|lutz')) continue;
+    out.push(synth(d, 'Hilton Garden Inn Lutz', 6000));
+  }
+  // Sep 19 Holistic — the trio only (Pat, Ashley, Michelle).
+  const trio = freeDayVendor(vendor.email) || /pat'?s potions|\bpat\b/i.test(who) || /verde|michelle|meunier/i.test(who);
+  if (trio && !src.some(r => day(r) === HOLISTIC_2026_0919)) {
+    out.push(synth(HOLISTIC_2026_0919, 'Trinity Yoga Wellness Center', 4000));
+  }
+  // Ashley: one free day per month across the whole year. A month
+  // whose recorded rows already carry a $0 row keeps that free day;
+  // in every other month her first synthesized date is free.
+  if (freeDayVendor(vendor.email)) {
+    const monthsWithFree = new Set(src.filter(r => Number(r.amountCents) === 0).map(r => day(r).slice(0, 7)));
+    const seen = new Set();
+    const synthSorted = out.filter(r => r.source === 'scott-ruled').sort((a, b) => day(a).localeCompare(day(b)));
+    for (const r of synthSorted) {
+      const m = day(r).slice(0, 7);
+      if (monthsWithFree.has(m) || seen.has(m)) continue;
+      seen.add(m);
+      r.amountCents = 0;
+      r.free = true;
+    }
+  }
+  return out.sort((a, b) => day(a).localeCompare(day(b)));
+}
+
 // --- Branded statement PDF -------------------------------------------
 // Hand-rolled PDF in the same manual-stream style as api.mjs
 // buildFloorPlanPdfBase64 (no PDF library anywhere in this repo).

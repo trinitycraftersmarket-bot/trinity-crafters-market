@@ -14,8 +14,8 @@
 // §124: the "Tumblers Ashley has made" section logs the delivery
 // side of the barter (admin.tumblerMade, market.tumbler_made) and
 // nets it against the credits at $20 each for the final total.
-import { api, esc, nice, todayKey } from './api.js?v=20261204-129';
-import { printExpenseReport } from './print.js?v=20261204-129';
+import { api, esc, nice, todayKey } from './api.js?v=20261204-130';
+import { printExpenseReport } from './print.js?v=20261204-130';
 
 const usd = n => '$' + (Number(n || 0) / 100).toFixed(2);
 const dateKey = v => String(v || '').slice(0, 10);

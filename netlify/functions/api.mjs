@@ -13,7 +13,7 @@ import {ensureHallway,hallwayFallbackSpace} from '../../server/hallway.mjs';
 import {vendorPaymentHistory,recordManualPayment,ensureVendorPaymentColumns} from '../../server/vendor-payments.mjs';
 import {logTumblerCredits,fixTumblerCreditEntries,addSeptemberTumblerCredits,addSeptember19TumblerCredit,topUpSeptemberTumblerCredits,logTumblerMade,deleteTumblerMade,listTumblerMade} from '../../server/tumbler-credit.mjs';
 import {pickAreaAttachment,allAreaAttachments,blockedRecipients} from '../../server/floorplan-mail.mjs';
-import {statementRateCents,marketForLocation,markFreeDays,buildStatementPdfBase64,statementFileName,statementEmailKey,freeDayVendor,bommeLeeStatementRows} from '../../server/statements.mjs';
+import {statementRateCents,marketForLocation,markFreeDays,buildStatementPdfBase64,statementFileName,statementEmailKey,freeDayVendor,bommeLeeStatementRows,regularYearRows2026} from '../../server/statements.mjs';
 const paypalBase=()=>process.env.PAYPAL_ENV==='live'?'https://api-m.paypal.com':'https://api-m.sandbox.paypal.com';
 async function paypalToken(){
  if(!process.env.PAYPAL_CLIENT_ID||!process.env.PAYPAL_CLIENT_SECRET)throw Error('PayPal invoicing is not connected yet.');
@@ -191,6 +191,20 @@ const statementBommeLee=(name,business)=>/bomme\s*lee/i.test(String(business||''
 // dateLabel is re-derived here so synthesized lines label exactly
 // like real rows.
 const bommeStatementRows=rows=>bommeLeeStatementRows(rows).map(r=>({...r,dateLabel:marketDateLabel(r.date)}));
+// §130 (Scott, Dec 4, 2026): ONE assembly path for every statement
+// surface (data / PDF / email): Bomme Lee's ruled set, else — for a
+// flagged regular in 2026 — the full-year completion
+// (regularYearRows2026 fills every 2026 market date the app has no
+// row for, at the regular rate, with Scott's exceptions). Rows come
+// back in true date order: loadStatementRows sorts the RAW rows by
+// String(date), which scrambles Date objects (weekday-name order),
+// so the final sort here runs on the mapped 'YYYY-MM-DD' dates.
+// Synthesized lines get real date labels, like bommeStatementRows.
+const finalizeStatementRows=(vendor,rows,year)=>{
+ let out=statementBommeLee(vendor.name,vendor.business)?bommeStatementRows(rows):rows;
+ if(!statementBommeLee(vendor.name,vendor.business)&&year===2026&&vendor.regular)out=regularYearRows2026(out,vendor);
+ return out.map(r=>r.dateLabel===r.date?{...r,dateLabel:marketDateLabel(r.date)}:r).sort((a,b)=>String(a.date).localeCompare(String(b.date)));
+};
 async function resolveStatementVendor(sql,seedEmail){
  const emailKey=statementEmailKey(seedEmail);
  if(!emailKey)throw Error('Vendor does not have an email address.');
@@ -549,15 +563,15 @@ ${description}`;
   const p=await req.json().catch(()=>({})),year=Number(p.year)||new Date().getFullYear();
   const vendor=await statementTarget(sql,u,p);
   let rows=await loadStatementRows(sql,vendor.email,year);
-  // Bomme Lee's statement is Scott's ruled set (§127).
-  if(statementBommeLee(vendor.name,vendor.business))rows=bommeStatementRows(rows);
+  // Bomme Lee's ruled set (§127) / regulars' full year (§130).
+  rows=finalizeStatementRows(vendor,rows,year);
   return json({vendor:{business:vendor.business,name:vendor.name,email:vendor.email,regular:vendor.regular},rows,totalCents:rows.reduce((n,r)=>n+r.amountCents,0)});
  }
  if(action==='vendor-statement-pdf'&&req.method==='POST'){
   const p=await req.json().catch(()=>({})),year=Number(p.year)||new Date().getFullYear();
   const vendor=await statementTarget(sql,u,p);
   let rows=await loadStatementRows(sql,vendor.email,year);
-  if(statementBommeLee(vendor.name,vendor.business))rows=bommeStatementRows(rows);
+  rows=finalizeStatementRows(vendor,rows,year);
   const totalCents=rows.reduce((n,r)=>n+r.amountCents,0);
   return json({base64:buildStatementPdfBase64({vendor,rows,year,totalCents}),filename:statementFileName(vendor,year)});
  }
@@ -1295,7 +1309,7 @@ trinitycraftersmarket@gmail.com`;
   const year=Number(p.year)||new Date().getFullYear();
   const v=await statementTarget(sql,u,p);
   let items=await loadStatementRows(sql,v.email,year);
-  if(statementBommeLee(v.name,v.business))items=bommeStatementRows(items);
+  items=finalizeStatementRows(v,items,year);
   const total=items.reduce((n,x)=>n+x.amountCents,0);
   const itemLines=items.map(x=>x.dateLabel+' — $'+(x.amountCents/100).toFixed(2)+' — '+(x.space||'')).join('\n');
   const body=`TRINITY CRAFTERS MARKET\nYEAR-END VENDOR PAYMENT STATEMENT — ${year}\n\nVendor: ${v.business||v.name}\nContact: ${v.name}\n${v.billing_address?'Billing address: '+v.billing_address+'\n':''}\nMarket dates:\n${itemLines}\n\nTotal recorded paid bookings: $${(total/100).toFixed(2)}\n\nThis statement summarizes payments recorded by Trinity Crafters Market and is provided for recordkeeping. It is not tax advice or an IRS tax form.\n\nTrinity Crafters Market\ntrinitycraftersmarket@gmail.com`;

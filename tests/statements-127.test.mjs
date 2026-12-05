@@ -145,7 +145,11 @@ test('api: the three statement actions + email PDF attachment', async () => {
   assert.ok(emailBlock.includes('attachments'), 'the statement email attaches the branded PDF');
   assert.ok(emailBlock.includes('statementTarget'), 'the statement email resolves imported vendors too');
   assert.match(src, /bommeLeeStatementRows/, 'api uses the Bomme Lee ruled-set builder');
-  assert.ok((src.match(/bommeStatementRows\(/g) || []).length >= 3, 'data, pdf and email all route Bomme Lee through the ruled set');
+  // §130: the three per-action Bomme ifs became ONE finalize path —
+  // finalizeStatementRows routes Bomme Lee through the ruled set
+  // internally, and data/pdf/email all call it.
+  assert.ok((src.match(/finalizeStatementRows\(vendor|finalizeStatementRows\(v,/g) || []).length >= 3, 'data, pdf and email all route through the finalize path');
+  assert.match(src, /statementBommeLee\(vendor\.name,vendor\.business\)\?bommeStatementRows\(rows\)/, 'the finalize path routes Bomme Lee through the ruled set');
   assert.match(src, /if\(bomme&&r\.date\.startsWith\('2026-07'\)\)continue;/, 'the backfill never auto-records her July rows per-date');
   assert.match(src, /referenceChecks/, 'the backfill dry run carries the reference-checks section');
 });
