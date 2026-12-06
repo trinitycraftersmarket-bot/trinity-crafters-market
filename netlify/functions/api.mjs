@@ -387,6 +387,39 @@ async function smartVendorCategoryScan(sql,{description,categoryId,dateIds=[]}){
  return {...scan,selected_category:selected.name,overlaps,conflicts,requires_review:!scan.selected_category_match||overlaps.length>0||conflicts.length>0,scanned_at:new Date().toISOString()};
 }
 
+// §134 (Scott, Dec 5, 2026): "January 9 is sold out anyway so if no
+// space is open mark it sold out and waitlist only." A date with NO
+// open spaces — the sold_out flag set, or every inside and every
+// outside spot taken (the same sold-out test the Market Day home
+// screen shows, home.js, with used counts from server/counts.mjs) —
+// is wait-list only. A pending application on such a date can never
+// be approved into a space, so it moves to the wait-list (the real
+// status, worked from the Wait List screen like any other wait-list
+// booking) instead of sitting in the review queue looking bookable.
+// Runs lazily at the head of the admin payload — the read that
+// renders the organizer screens — inside the shared advisory lock so
+// it cannot race an approval or a fresh application. No email goes
+// out on the automatic move; each move is audit-logged. New
+// applications for a sold-out date already land on the wait-list at
+// submit (the apply flow's spaceFull test), so this sweep only
+// catches applications that were pending before the date filled.
+export async function sweepSoldOutWaitlist(sql,u){
+ await sql.begin(async tx=>{
+  await tx`select pg_advisory_xact_lock(708821)`;
+  const events=await tx`select e.* from market.events e where (e.date + coalesce(e.end_time,time '15:00') + interval '1 minute') > (now() at time zone 'America/New_York')`;
+  for(const e of events){
+   const inv=await eventInventory(tx,e.id);
+   const open=s=>e[s+'_open']===false?0:Math.max(0,Number(e[s+'_capacity']||0)-(inv[s]||0));
+   if(!(e.sold_out||(open('indoor')===0&&open('outdoor')===0)))continue;
+   const pendings=await tx`select id from market.bookings where event_id=${e.id} and status='pending'`;
+   for(const p of pendings){
+    await tx`update market.bookings set status='waitlist',waitlisted_at=now(),decision_reason='Date sold out — wait-list only' where id=${p.id} and status='pending'`;
+    await audit(tx,u,'booking waitlist',{id:p.id,reason:'Date sold out — wait-list only',auto:true});
+   }
+  }
+ });
+}
+
 export default async req=>{
  try{
  const url=new URL(req.url),action=url.searchParams.get('action')||'public';
@@ -977,6 +1010,7 @@ ${description}`;
  }
  if(action==='admin'){
   await ensureApplicationAttempts(sql);await ensureWaitlistSchema(sql);await ensureHallway(sql);await ensureCoupons(sql);await ensureVendorWarnings(sql);
+  await sweepSoldOutWaitlist(sql,u); // §134: pending applications on sold-out dates move to the wait-list before the payload is built
   const applicationAttempts=await sql`select aa.*,c.name category_name from market.application_attempts aa left join market.categories c on c.id=aa.category_id where aa.last_seen_at>now()-interval '45 days' and aa.status<>'completed' order by case when aa.status in ('failed','draft','submitting') then 0 else 1 end,aa.last_seen_at desc limit 250`;
   await sql`alter table market.imported_attendees add column if not exists payment_reference text, add column if not exists approval_code text, add column if not exists card_brand text, add column if not exists card_last4 text, add column if not exists payment_processor_status text, add column if not exists paid_at timestamptz, add column if not exists featured_posted_at timestamptz, add column if not exists social_products text, add column if not exists payment_recorded_at timestamptz, add column if not exists payment_recorded_by text, add column if not exists cancellation_reason text, add column if not exists cancelled_at timestamptz, add column if not exists cancelled_by text, add column if not exists setup_tables smallint`;
   await sql`alter table market.bookings add column if not exists featured_posted_at timestamptz, add column if not exists social_products text, add column if not exists cancellation_reason text, add column if not exists cancelled_at timestamptz, add column if not exists cancelled_by text, add column if not exists setup_tables smallint`;

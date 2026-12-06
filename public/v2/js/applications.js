@@ -9,8 +9,8 @@
 // from a legacy module. v2 cannot import legacy modules, so the flag here
 // uses the scan SAVED on the application at submit time
 // (agreements.category_scan) — the same data the legacy review reads first.
-import { api, fn, esc, money, nice, niceShort } from './api.js?v=20261204-132';
-import { normalizeSpace, attendeeRows } from './data.js?v=20261204-132';
+import { api, fn, esc, money, nice, niceShort } from './api.js?v=20261205-133';
+import { normalizeSpace, attendeeRows, spotsOpen } from './data.js?v=20261205-133';
 
 const STATUS_LABEL = { pending: 'Pending', approved: 'Approved', held: 'Payment due', paid: 'Paid', waitlist: 'Wait-list', declined: 'Declined', cancelled: 'Cancelled', expired: 'Expired' };
 const STATUS_CLASS = { pending: 'warn', approved: 'neutral', held: 'warn', paid: 'ok', waitlist: 'neutral', declined: 'bad', cancelled: 'bad', expired: 'bad' };
@@ -53,7 +53,7 @@ function sortRows(rows, sort) {
     : sort === 'status' ? String(x.status).localeCompare(String(y.status)) || String(x.date).localeCompare(String(y.date))
     : String(x.date).localeCompare(String(y.date)) || byBiz(x, y));
 }
-function groupedHtml(rows, cardFn) {
+function groupedHtml(rows, cardFn, dateBadge) {
   const groups = new Map();
   for (const b of rows) {
     const key = b.date ? String(b.date).slice(0, 10) : 'none';
@@ -61,7 +61,7 @@ function groupedHtml(rows, cardFn) {
     groups.get(key).push(b);
   }
   return [...groups.entries()].map(([date, list]) => `
-    <h3 class="section-title">${date === 'none' ? 'No market date' : esc(nice(date))} · ${list.length} booking${list.length === 1 ? '' : 's'}</h3>
+    <h3 class="section-title">${date === 'none' ? 'No market date' : esc(nice(date))} · ${list.length} booking${list.length === 1 ? '' : 's'}${dateBadge ? dateBadge(date) : ''}</h3>
     <div class="vendor-list">${list.map(cardFn).join('')}</div>`).join('');
 }
 
@@ -126,13 +126,34 @@ export function renderApplications(ctx, root) {
   // they sell, from the same application-conflicts payload the panel
   // below uses, so the double-booking is visible on the flag without
   // opening anything else.
+  // §133 (Scott, Dec 5, 2026): "Add to this who is selling what and
+  // why it's a conflict." The payload now carries a LIST of entries
+  // per booking: the §82 selected-category entry plus one via:'scan'
+  // entry per category the saved scan flagged full (the products-fit
+  // categories, e.g. Firefly Fiber Studio selected "Crochet & Knit
+  // Goods" but its products fit the already-full "Crochet Plush
+  // Toys"). The flag names the holders of EACH flagged category, so
+  // who is selling what — and why it conflicts — is on the flag.
+  const conflictEntries = b => conflictMap?.[b.id] || [];
   function conflictHoldersHtml(b) {
-    const c = conflictMap?.[b.id];
-    if (!c || !(c.vendors || []).length) return '';
-    return `<br><strong>Already in ${esc(c.category)}:</strong><br>${c.vendors.map(v => sellsLine(v.business, v.sells)).join('<br>')}`;
+    const entries = conflictEntries(b);
+    if (!entries.length) return '';
+    const flagCats = new Set(savedCategoryFlag(b)?.conflicts || []);
+    const rendered = new Set();
+    let html = '';
+    for (const e of entries) {
+      if (e.via !== 'scan' || !flagCats.has(e.category) || !(e.vendors || []).length || rendered.has(e.category)) continue;
+      rendered.add(e.category);
+      html += `<br><strong>Already booked in ${esc(e.category)}:</strong><br>${e.vendors.map(v => sellsLine(v.business, v.sells)).join('<br>')}`;
+    }
+    const c = entries.find(e => e.via !== 'scan');
+    if (c && (c.vendors || []).length && !rendered.has(c.category))
+      html += `<br><strong>Already in ${esc(c.category)}:</strong><br>${c.vendors.map(v => sellsLine(v.business, v.sells)).join('<br>')}`;
+    return html;
   }
   function conflictPanelHtml(b) {
-    const c = conflictMap?.[b.id];
+    const entries = conflictEntries(b);
+    const c = entries.find(e => e.via !== 'scan') || entries[0];
     if (!c) return '';
     return `<p class="note flag-note"><strong>⚠ Category conflict — who sells what (${esc(c.category)} is full for this date)</strong><br>${sellsLine(c.applicant.business, c.applicant.sells)}<br>${(c.vendors || []).map(v => sellsLine(v.business, v.sells)).join('<br>')}</p>`;
   }
@@ -167,7 +188,10 @@ export function renderApplications(ctx, root) {
     try {
       const r = await fn('vendor-credit', { action: 'application-conflicts' });
       const m = {};
-      for (const c of r.conflicts || []) m[c.booking_id] = c;
+      // §133: a booking can carry several conflict entries (its
+      // selected category plus each scan-flagged fit category) — keep
+      // them all, in payload order.
+      for (const c of r.conflicts || []) (m[c.booking_id] ||= []).push(c);
       conflictMap = m;
     } catch { conflictMap = {}; }
   }
@@ -197,6 +221,7 @@ export function renderApplications(ctx, root) {
       ${b.status === 'held' && b.invoice_reference ? `<p class="note"><strong>${/^INV2-/i.test(String(b.invoice_reference)) ? 'PayPal invoice' : 'Invoice sent manually'} · Ref ${esc(b.invoice_reference)}</strong></p>` : ''}
       ${b.status === 'paid' && b.payment_reference ? `<p class="note"><strong>Payment ref:</strong> ${esc(b.payment_reference)}</p>` : ''}
       ${b.status === 'declined' && b.decision_reason ? `<p class="note"><strong>Decline reason:</strong> ${esc(b.decision_reason)}</p>` : ''}
+      ${b.status === 'waitlist' && b.decision_reason ? `<p class="note"><strong>Wait-list reason:</strong> ${esc(b.decision_reason)}</p>` : ''}
       <div class="vendor-actions">
         ${primaryActions(b)}
         ${creditFor(b) ? `<button class="btn primary small" data-act="approve-credit" data-id="${esc(b.id)}">Approve &amp; apply ${money(creditFor(b).remaining_amount)} credit</button>` : ''}
@@ -442,9 +467,22 @@ export function renderApplications(ctx, root) {
     ].map(([k, big, small]) => `<button class="stat stat-btn ${view.status === k ? 'gold' : ''}" data-quick="${k}"><b>${big}</b><span>${small}</span></button>`).join('');
     root.querySelectorAll('[data-quick]').forEach(btn => btn.onclick = () => { view.status = btn.dataset.quick === 'attention' ? 'attention' : btn.dataset.quick; root.querySelector('#v2-app-status').value = view.status; draw(); });
 
+    // §134 (Scott, Dec 5, 2026): sold-out dates are marked wherever
+    // this screen names a date — the date-group headers and the date
+    // filter. Same sold-out test as the Market Day home screen: the
+    // sold_out flag, or no inside and no outside spots open (spotsOpen
+    // reads the server's used counts off the event rows). Pending
+    // applications on these dates have already been moved to the
+    // wait-list server-side (§134 sweep), so they render in the
+    // wait-list below like any other wait-list booking.
+    const soldOutEvent = e => e.sold_out || (spotsOpen(e, 'indoor') === 0 && spotsOpen(e, 'outdoor') === 0);
+    const soldOutDates = new Set((a.events || []).filter(soldOutEvent).map(e => String(e.date).slice(0, 10)));
+    const soldOutIds = new Set((a.events || []).filter(soldOutEvent).map(e => String(e.id)));
+    const dateBadge = k => soldOutDates.has(k) ? ' · <span class="status bad">Sold out</span>' : '';
+
     // Filter option lists are rebuilt from the payload each draw.
     const evSel = root.querySelector('#v2-app-event');
-    evSel.innerHTML = '<option value="">All upcoming dates</option>' + (a.events || []).map(e => `<option value="${esc(e.id)}">${esc(nice(e.date))}${e.location ? ' — ' + esc(e.location) : ''}</option>`).join('');
+    evSel.innerHTML = '<option value="">All upcoming dates</option>' + (a.events || []).map(e => `<option value="${esc(e.id)}">${esc(nice(e.date))}${e.location ? ' — ' + esc(e.location) : ''}${soldOutIds.has(String(e.id)) ? ' — Sold out' : ''}</option>`).join('');
     evSel.value = view.eventId;
     const catSel = root.querySelector('#v2-app-category');
     const cats = [...new Set(all().map(b => b.category).filter(Boolean))].sort((x, y) => x.localeCompare(y));
@@ -459,14 +497,14 @@ export function renderApplications(ctx, root) {
       && matches(b, view.q));
     rows = sortRows(rows, view.sort);
     const listEl = root.querySelector('#v2-app-list');
-    listEl.innerHTML = (groupedHtml(rows, cardHtml) || `<div class="card empty-card">No active applications match these filters.</div>`)
+    listEl.innerHTML = (groupedHtml(rows, cardHtml, dateBadge) || `<div class="card empty-card">No active applications match these filters.</div>`)
       + `<p class="note">${rows.length} of ${act.length} active applications shown.</p>`;
     bindCards(listEl);
 
     let closedRows = closed.filter(b => (!view.closedStatus || b.status === view.closedStatus) && matches(b, view.closedQ));
     closedRows = sortRows(closedRows, 'date');
     const closedEl = root.querySelector('#v2-closed-list');
-    closedEl.innerHTML = (groupedHtml(closedRows, cardHtml) || `<div class="card empty-card">No wait-list, cancelled or declined applications match.</div>`)
+    closedEl.innerHTML = (groupedHtml(closedRows, cardHtml, dateBadge) || `<div class="card empty-card">No wait-list, cancelled or declined applications match.</div>`)
       + `<p class="note">${closedRows.length} of ${closed.length} closed applications shown. Wait-list offers are managed on the Wait List screen.</p>`;
     bindCards(closedEl);
   }

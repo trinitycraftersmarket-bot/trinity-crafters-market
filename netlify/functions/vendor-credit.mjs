@@ -193,26 +193,68 @@ export async function redeemForApplication(sql,{booking_id,credit_id},u){
 // The applicant's own record is excluded from the holder list by identity
 // key, and a date whose cap is consumed only by the applicant themselves
 // is not a conflict.
+//
+// §133 (Scott, Dec 5, 2026): "Add to this who is selling what and why
+// it's a conflict." The pass above only covers the applicant's SELECTED
+// category, but the saved category scan (agreements.category_scan) also
+// flags categories the applicant's products FIT that are already full
+// on that date — the Firefly Fiber Studio case: applied under "Crochet
+// & Knit Goods (Not Plush Toys)", products fit "Crochet Plush Toys",
+// and that category was full, yet the flag named no holder because the
+// selected category had room. So each booking ALSO emits one entry per
+// scan-conflict category for its own event (via:'scan'), holders from
+// the same eventInventory counting, so the client flag can name who is
+// already booked in that category and what they sell. Used/limit are
+// recomputed live; a scan category that has since gained room still
+// lists its holders (they are why it filled), and a category with no
+// other holder emits nothing.
 export async function applicationConflicts(sql){
  await ensureProfileSchema(sql);
- const apps=await sql`select b.id booking_id,b.event_id,a.vendor_id,a.email,a.phone,a.business,a.name,a.description,c.id category_id,c.name category,c.vendor_limit,o.vendor_limit override_limit,to_char(e.date,'YYYY-MM-DD') event_date from market.bookings b join market.applications a on a.id=b.application_id join market.categories c on c.id=a.category_id join market.events e on e.id=b.event_id left join market.event_category_limits o on o.event_id=b.event_id and o.category_id=a.category_id where b.status in ('pending','waitlist','approved','held') order by e.date,a.business`;
+ const apps=await sql`select b.id booking_id,b.event_id,a.vendor_id,a.email,a.phone,a.business,a.name,a.description,a.agreements,c.id category_id,c.name category,c.vendor_limit,o.vendor_limit override_limit,to_char(e.date,'YYYY-MM-DD') event_date from market.bookings b join market.applications a on a.id=b.application_id join market.categories c on c.id=a.category_id join market.events e on e.id=b.event_id left join market.event_category_limits o on o.event_id=b.event_id and o.category_id=a.category_id where b.status in ('pending','waitlist','approved','held') order by e.date,a.business`;
  const cache=new Map(),out=[];
- for(const b of apps){
-  const cap=categoryCap(b.override_limit,b.vendor_limit);if(cap<=0)continue;
-  const key=String(b.event_id)+'|'+String(b.category_id);
+ // One cached holder assembly per (event, category): the deduped active
+ // vendors holding that category on that date, with their sells text.
+ async function loadEntry(eventId,categoryId){
+  const key=String(eventId)+'|'+String(categoryId);
   if(!cache.has(key)){
-   const inv=await eventInventory(sql,b.event_id),vendors=[];
-   for(const h of inv.vendors.filter(v=>String(v.category_id)===String(b.category_id))){
+   const inv=await eventInventory(sql,eventId),vendors=[];
+   for(const h of inv.vendors.filter(v=>String(v.category_id)===String(categoryId))){
     if(h.source==='booking'){const [r]=await sql`select a.business,a.description,p.description profile_description from market.bookings bk join market.applications a on a.id=bk.application_id left join market.vendor_profiles p on p.email=lower(trim(a.email)) where bk.id=${h.id}`;if(r)vendors.push({key:h.key,business:r.business||'',sells:String(r.description||'').trim()||String(r.profile_description||'').trim()});}
     else{const [r]=await sql`select coalesce(nullif(i.business,''),i.name) business,i.selling,p.description profile_description from market.imported_attendees i left join market.vendor_profiles p on p.email=lower(trim(both ' ,' from i.email)) where i.id=${h.id}`;if(r)vendors.push({key:h.key,business:r.business||'',sells:String(r.selling||'').trim()||String(r.profile_description||'').trim()});}
    }
-   cache.set(key,{used:inv.categories.get(String(b.category_id))||0,vendors});
+   cache.set(key,{used:inv.categories.get(String(categoryId))||0,vendors});
   }
-  const entry=cache.get(key);if(entry.used<cap)continue;
+  return cache.get(key);
+ }
+ for(const b of apps){
   const selfKey=vendorIdentityKey({vendor_id:b.vendor_id,email:b.email,phone:b.phone,business:b.business,name:b.name,id:b.booking_id});
-  const others=entry.vendors.filter(v=>v.key!==selfKey).map(({business,sells})=>({business,sells}));
-  if(!others.length)continue;
-  out.push({booking_id:b.booking_id,event_id:b.event_id,event_date:b.event_date,category:b.category,limit:cap,used:entry.used,applicant:{business:b.business||b.name||'',sells:String(b.description||'').trim()},vendors:others});
+  const applicant={business:b.business||b.name||'',sells:String(b.description||'').trim()};
+  const othersOf=entry=>entry.vendors.filter(v=>v.key!==selfKey).map(({business,sells})=>({business,sells}));
+  // Selected category at/over its cap (the original Oct 22 behavior).
+  const cap=categoryCap(b.override_limit,b.vendor_limit);
+  if(cap>0){
+   const entry=await loadEntry(b.event_id,b.category_id);
+   if(entry.used>=cap){
+    const others=othersOf(entry);
+    if(others.length)out.push({booking_id:b.booking_id,event_id:b.event_id,event_date:b.event_date,category:b.category,limit:cap,used:entry.used,applicant,vendors:others});
+   }
+  }
+  // §133: scan-conflict categories (products-fit categories the saved
+  // scan found full on this booking's date), same holder treatment.
+  const scanRaw=typeof b.agreements==='string'?(()=>{try{return JSON.parse(b.agreements);}catch{return null;}})():b.agreements;
+  const scanConflicts=Array.isArray(scanRaw?.category_scan?.conflicts)?scanRaw.category_scan.conflicts:[];
+  const seenCats=new Set([String(b.category_id)]);
+  for(const sc of scanConflicts){
+   if(!sc||!sc.category||String(sc.event_id||'')!==String(b.event_id))continue;
+   const [cat]=await sql`select id,name,vendor_limit from market.categories where active and lower(name)=lower(${sc.category}) limit 1`;
+   if(!cat||seenCats.has(String(cat.id)))continue;
+   seenCats.add(String(cat.id));
+   const [ov]=await sql`select vendor_limit from market.event_category_limits where event_id=${b.event_id} and category_id=${cat.id}`;
+   const entry=await loadEntry(b.event_id,cat.id);
+   const others=othersOf(entry);
+   if(!others.length)continue;
+   out.push({booking_id:b.booking_id,event_id:b.event_id,event_date:b.event_date,category:cat.name,limit:categoryCap(ov?.vendor_limit,cat.vendor_limit),used:entry.used,via:'scan',applicant,vendors:others});
+  }
  }
  return out;
 }
