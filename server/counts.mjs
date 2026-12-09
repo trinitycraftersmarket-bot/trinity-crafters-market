@@ -145,6 +145,29 @@ export async function effectiveCategoryLimits(sql,eventId){
  return new Map(rows.map(r=>[String(r.id),r.lim]));
 }
 
+// §135 (Scott, Dec 9, 2026) — one-time correction. Scott's rule: "max
+// vendors per category and date is 1." Most category defaults already
+// sat at 1 (the Setup bulk action), but 13 active categories still had
+// vendor_limit 0 — NO cap, a leftover of the §54 Holly-era ruling — so
+// any number of vendors in those categories could book the same date
+// (Scott's screenshot: Art, Candles, the Crochet categories showing
+// "No cap" while everything else showed 1). This sets every active
+// category whose default is 0 back to 1. Defaults already at a real
+// cap are untouched (501c at 1, §63; 'Other' at 4), and per-date
+// overrides in market.event_category_limits are never touched.
+// Guarded by an audit marker so it runs exactly once — a limit Scott
+// changes by hand afterwards stays changed. Rides publicData's ensure
+// chain, like ensureHallway / ensureCoupons.
+export async function ensureCategoryCapsOnePerDate(sql){
+ await sql.begin(async tx=>{
+  await tx`select pg_advisory_xact_lock(708821)`;
+  const [done]=await tx`select id from market.audit where action='category caps set to one per date' limit 1`;
+  if(done)return;
+  const changed=await tx`update market.categories set vendor_limit=1 where active and vendor_limit=0 returning id`;
+  await tx`insert into market.audit(actor,action,detail) values('system','category caps set to one per date',${tx.json({count:changed.length,section:'§135'})})`;
+ });
+}
+
 // Capacity guard with the same messages as server/rules.mjs checkCapacity,
 // but computed from the unified (deduped, bookings + imported) counts.
 // `selfKey` is the vendorIdentityKey of the vendor being added: if that
