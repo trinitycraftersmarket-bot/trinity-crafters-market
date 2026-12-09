@@ -1,7 +1,7 @@
 import postgres from 'postgres';
 import {createClient} from '@supabase/supabase-js';
 import {normalizePhone} from './rules.mjs';
-import {publicCounts,categoryCountRows,ensureCategoryCapsOnePerDate} from './counts.mjs';
+import {publicCounts,categoryCountRows,ensureCategoryCapsOnePerDate,ensureFireflyPlushToysMove} from './counts.mjs';
 import {ensureHallway} from './hallway.mjs';
 import {ensureCoupons} from './coupons.mjs';
 // User-facing validation failures are thrown as plain Errors all over the
@@ -126,7 +126,7 @@ export async function flushMail(){
  return {sent,failed};
 }
 export async function publicData(){
- const sql=db();await expire(sql);await ensureHallway(sql);await ensureCoupons(sql);await ensureCategoryCapsOnePerDate(sql);
+ const sql=db();await expire(sql);await ensureHallway(sql);await ensureCoupons(sql);await ensureCategoryCapsOnePerDate(sql);await ensureFireflyPlushToysMove(sql);
  // Live inventory uses the same active vendor records shown on the attendance list.
  // All used-space / used-category numbers come from server/counts.mjs — the
  // single counting function (owner semantics: pending does not reserve;

@@ -168,6 +168,53 @@ export async function ensureCategoryCapsOnePerDate(sql){
  });
 }
 
+// §136 (Scott, Dec 9, 2026) — one-time correction. Firefly Fiber Studio
+// ("Crochet amigurumi and home decor") sits in Crochet & Knit Goods on
+// the May 15 / Jun 12 / Jul 17, 2027 dates, so Knit Goods reads full
+// while Crochet Plush Toys — what amigurumi actually is — reads open.
+// Scott: move Firefly to Crochet Plush Toys for May–Jul. Toys then
+// reads full (1 of 1, sold out) and Knit Goods reopens. Scoped to those
+// three dates only: an application that also covers other dates is
+// CLONED for the in-scope bookings, never retagged wholesale, and
+// imported attendee rows move per-date. The May 15 Plush Toys date
+// override of 0 (no cap) is deleted with the move — it was the one row
+// keeping Toys uncapped that day; every other override is untouched.
+// The vendor master record keeps its category (future applications are
+// Scott's call, not this fix's). Audit-guarded, runs exactly once.
+export async function ensureFireflyPlushToysMove(sql){
+ await sql.begin(async tx=>{
+  await tx`select pg_advisory_xact_lock(708821)`;
+  const [done]=await tx`select id from market.audit where action='firefly moved to crochet plush toys' limit 1`;
+  if(done)return;
+  const [knit]=await tx`select id from market.categories where name='Crochet & Knit Goods (Not Plush Toys)'`;
+  const [plush]=await tx`select id from market.categories where name='Crochet Plush Toys'`;
+  let retagged=0,cloned=0,bookingsMoved=0,importedMoved=0,mayOverrideRemoved=0;
+  if(knit&&plush){
+   const imported=await tx`update market.imported_attendees set category_id=${plush.id}, category='Crochet Plush Toys' where category_id=${knit.id} and not coalesce(cancelled,false) and event_id in (select id from market.events where date::text in ('2027-05-15','2027-06-12','2027-07-17')) and (lower(trim(coalesce(business,''))) like '%firefly%' or lower(trim(coalesce(name,''))) like '%firefly%') returning id`;
+   importedMoved=imported.length;
+   const apps=await tx`select distinct a.id from market.applications a join market.bookings b on b.application_id=a.id where a.category_id=${knit.id} and b.status in ('pending','waitlist','approved','held','paid') and b.event_id in (select id from market.events where date::text in ('2027-05-15','2027-06-12','2027-07-17')) and (lower(trim(coalesce(a.business,''))) like '%firefly%' or lower(trim(coalesce(a.name,''))) like '%firefly%')`;
+   for(const app of apps){
+    const [outside]=await tx`select count(*)::int as n from market.bookings where application_id=${app.id} and status in ('pending','waitlist','approved','held','paid') and event_id not in (select id from market.events where date::text in ('2027-05-15','2027-06-12','2027-07-17'))`;
+    if(outside.n===0){
+     await tx`update market.applications set category_id=${plush.id} where id=${app.id}`;
+     const moved=await tx`select id from market.bookings where application_id=${app.id} and status in ('pending','waitlist','approved','held','paid') and event_id in (select id from market.events where date::text in ('2027-05-15','2027-06-12','2027-07-17'))`;
+     retagged++;bookingsMoved+=moved.length;
+    }else{
+     await tx`create temp table firefly_clone on commit drop as select * from market.applications where id=${app.id}`;
+     await tx`update firefly_clone set id=gen_random_uuid(), category_id=${plush.id}`;
+     const [clone]=await tx`insert into market.applications select * from firefly_clone returning id`;
+     await tx`drop table firefly_clone`;
+     const moved=await tx`update market.bookings set application_id=${clone.id} where application_id=${app.id} and status in ('pending','waitlist','approved','held','paid') and event_id in (select id from market.events where date::text in ('2027-05-15','2027-06-12','2027-07-17')) returning id`;
+     cloned++;bookingsMoved+=moved.length;
+    }
+   }
+   const may=await tx`delete from market.event_category_limits where category_id=${plush.id} and vendor_limit=0 and event_id in (select id from market.events where date::text='2027-05-15') returning event_id`;
+   mayOverrideRemoved=may.length;
+  }
+  await tx`insert into market.audit(actor,action,detail) values('system','firefly moved to crochet plush toys',${tx.json({section:'§136',applications_retagged:retagged,applications_cloned:cloned,bookings_moved:bookingsMoved,imported_moved:importedMoved,may_override_removed:mayOverrideRemoved})})`;
+ });
+}
+
 // Capacity guard with the same messages as server/rules.mjs checkCapacity,
 // but computed from the unified (deduped, bookings + imported) counts.
 // `selfKey` is the vendorIdentityKey of the vendor being added: if that
