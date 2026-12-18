@@ -132,7 +132,17 @@ export async function createAndSendStripeInvoiceMonthly(sql,u,monthlyInvoiceId){
  if(!i)throw Error('Invoice not found.');
  if(i.status==='cancelled')throw Error('Cancelled invoices cannot be invoiced.');
  if(i.status==='paid')throw Error('This invoice is already paid.');
- if(i.stripe_invoice_id)throw Error('This invoice already has a Stripe invoice.');
+ // §139 resend: a bill that already went out via Stripe can be sent
+ // again from the Monthly Billing screen — the previous Stripe
+ // invoice is voided first (a paid one refuses), so the vendor only
+ // ever has one payable Stripe invoice for the bill and a re-send
+ // never creates a duplicate.
+ if(i.stripe_invoice_id){
+  const old=await voidStripeInvoice(i.stripe_invoice_id);
+  if(old?.skipped==='paid')throw Error('This invoice already has a paid Stripe invoice.');
+  if(!old?.handled)throw Error('The previous Stripe invoice could not be voided, so a new one was not sent.');
+  await audit(sql,u,'stripe invoice voided on resend',{invoice_id:i.id,stripe_invoice_id:i.stripe_invoice_id,status:old.status,monthly:true});
+ }
  const [paid]=await sql`select coalesce(sum(amount),0)::bigint as paid from market.vendor_payments where monthly_invoice_id=${i.id}`;
  const balance=Math.max(0,Number(i.amount||0)-Number(i.discount||0)+Number(i.late_fee||0)-Number(paid?.paid||0));
  if(balance<=0)throw Error('This invoice is already paid.');

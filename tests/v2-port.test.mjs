@@ -93,7 +93,7 @@ test('stage D: monthly billing screen uses the monthly-invoices function actions
   assert.ok(app.includes('renderBilling'), 'app.js must dispatch to renderBilling');
   const b = read(v2js, 'billing.js');
   assert.ok(b.includes("/.netlify/functions/monthly-invoices"), 'must call the monthly-invoices function');
-  for (const s of ["'add-bill'", "'update'", "'cancel'", "'edit-item'", "'email'", "'godaddy-sent'", 'token='])
+  for (const s of ["'add-bill'", "'update'", "'cancel'", "'edit-item'", "'email'", "'stripe-send'", 'token='])
     assert.ok(b.includes(s), `billing.js must use the ${s} action`);
   assert.ok(b.includes('dueOf'), 'the due math helper must exist');
   assert.ok(b.includes("i.status === 'cancelled' ? 0"), 'cancelled invoices must be due $0');

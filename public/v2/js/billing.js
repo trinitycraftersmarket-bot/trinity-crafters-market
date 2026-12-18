@@ -1,8 +1,8 @@
 // Monthly Billing: vendor monthly invoices — add bills, track balances,
-// edit charges, mark GoDaddy invoices sent, print and email. Native v2
+// edit charges, send Stripe invoices, print and email. Native v2
 // port of the classic Monthly Billing panel (organizer-tools): same
 // monthly-invoices function, same actions (list / add-bill / update /
-// cancel / edit-item / delete-item / email / godaddy-sent / print), same due math
+// cancel / edit-item / delete-item / email / stripe-send / print), same due math
 // (amount − discount + late fee; cancelled invoices are due $0). The
 // classic filters only show/hide invoice cards — here they re-render
 // just the list, so the Add Bill form is never disturbed.
@@ -10,8 +10,8 @@
 // email-receipt against the shared vendor_payments ledger. Due is the
 // BALANCE (total − paid_total, which the list attaches per invoice); a
 // partially covered invoice carries the stored status 'partial'.
-import { api, esc, getToken, nice } from './api.js?v=20261217-137';
-import { monthlyRoster, rosterPrefill, cleanEmail } from './roster.js?v=20261217-137';
+import { api, esc, getToken, nice } from './api.js?v=20261217-139';
+import { monthlyRoster, rosterPrefill, cleanEmail } from './roster.js?v=20261217-139';
 
 const usd = n => '$' + (Number(n || 0) / 100).toFixed(2);
 const DISCOUNT_REASONS = ['Barter', 'Free day', 'Credit applied', 'Rate adjustment', 'Tumbler credit', 'Other'];
@@ -49,11 +49,33 @@ export function renderBilling(ctx, root) {
   const selectedEvents = new Set();
   const currentMonth = new Date().toISOString().slice(0, 7);
 
+  const stripeOn = () => !!(ctx.state.admin && ctx.state.admin.integrations && ctx.state.admin.integrations.stripe);
+  // §139: every status-changing action (cancel / update / record-payment
+  // / stripe-send / …) returns the fresh invoice row, but mutate() used
+  // to throw that response away and rely on the full reload below to
+  // reflect the change — when the reload returned pre-commit data or
+  // was superseded, the mounted card kept its old status until a manual
+  // refresh (Scott, Dec 17, 2026: Verde's cancelled bill only showed
+  // CANCELLED after refreshing). Now the returned row is patched into
+  // the local list and the cards re-render at once; load() remains the
+  // backstop, and its sequence stamp keeps a slower earlier load from
+  // overwriting a newer one.
+  let loadSeq = 0;
+  const applyInvoiceRow = row => {
+    if (!row || !row.id) return;
+    const ix = invoices.findIndex(x => String(x.id) === String(row.id));
+    if (ix >= 0) invoices[ix] = { ...invoices[ix], ...row };
+    else invoices.unshift(row);
+    drafts.delete(String(row.id));
+    drawList();
+  };
   const load = async () => {
+    const seq = ++loadSeq;
     const [inv, vend] = await Promise.all([
       miCall(null),
       api('vendor-list').catch(() => [])
     ]);
+    if (seq !== loadSeq) return; // a newer load already won
     invoices = inv.invoices || [];
     vendors = vend || [];
     drafts.clear();
@@ -65,7 +87,8 @@ export function renderBilling(ctx, root) {
   };
   const mutate = async (call, okMsg) => {
     try {
-      await call();
+      const result = await call();
+      applyInvoiceRow(result?.invoice);
       await load();
       if (okMsg) ctx.toast(okMsg);
     } catch (e) { ctx.toast(e.message, true); }
@@ -117,7 +140,7 @@ export function renderBilling(ctx, root) {
         <option value="">Choose method</option>
         ${['Cash', 'Credit Card', 'GoDaddy Invoice'].map(m => `<option ${fVal('method', i.payment_method || '') === m ? 'selected' : ''}>${m}</option>`).join('')}
       </select></label>
-      <p class="note"><strong>GoDaddy invoice:</strong> ${i.godaddy_invoice_sent_count ? 'Sent ' + i.godaddy_invoice_sent_count + ' time' + (i.godaddy_invoice_sent_count === 1 ? '' : 's') + ' · First ' + esc(new Date(i.godaddy_invoice_first_sent_at).toLocaleString('en-US', { timeZone: 'America/New_York' })) + ' · Last ' + esc(new Date(i.godaddy_invoice_last_sent_at).toLocaleString('en-US', { timeZone: 'America/New_York' })) : 'Not marked sent yet'}</p>
+      <p class="note"><strong>Stripe invoice:</strong> ${i.stripe_invoice_id ? (i.status === 'paid' ? 'Paid · ' : 'Sent · ') + esc(i.stripe_invoice_id) : 'Not sent yet'}</p>
       ${i.sent_at ? `<p class="note"><strong>Invoice email:</strong> Emailed · Last ${esc(new Date(i.sent_at).toLocaleString('en-US', { timeZone: 'America/New_York' }))} · to ${esc(i.vendor_email || '')}</p>` : ''}
       ${i.status === 'cancelled' && i.cancel_reason ? `<p class="note"><strong>Cancellation:</strong> ${esc(i.cancel_reason)}</p>` : ''}
       ${(i.payments || []).length ? `<div class="bill-payments"><h4 class="mini-title">Payments</h4>${(i.payments || []).map(p => `
@@ -127,7 +150,7 @@ export function renderBilling(ctx, root) {
       <div class="vendor-actions">
         <button class="btn primary small" data-bill-act="save">Save Changes</button>
         ${i.status !== 'paid' && i.status !== 'cancelled' ? '<button class="btn small" data-bill-act="record-payment">Record payment</button>' : ''}
-        <button class="btn small" data-bill-act="godaddy">Mark GoDaddy Invoice Sent</button>
+        ${i.status !== 'paid' && i.status !== 'cancelled' ? (stripeOn() ? `<button class="btn small" data-bill-act="stripe">${i.stripe_invoice_id ? 'Resend Stripe invoice' : 'Send Stripe invoice'}</button>` : '<span class="note">Stripe is not connected yet — invoices can\'t be sent until Stripe is connected.</span>') : ''}
         <button class="btn small" data-bill-act="edit">Edit Charges</button>
         <button class="btn small" data-bill-act="print">Print</button>
         <button class="btn small" data-bill-act="email">Email</button>
@@ -318,15 +341,20 @@ export function renderBilling(ctx, root) {
       mutate(() => miCall('record-payment', { id: i.id, amount: Number(f.get('amount')), payment_method: f.get('payment_method'), comment: f.get('comment') }), 'Payment recorded.');
     };
   }
-  function godaddySheet(i) {
+  // §139: send (or re-send) the bill as a Stripe invoice — the same
+  // confirm wording pattern as the Invoice Center's mi-stripe. A
+  // re-send voids the previous Stripe invoice server-side first, so
+  // the vendor only ever has one payable invoice for the bill.
+  function stripeSheet(i) {
+    const resend = !!i.stripe_invoice_id;
     ctx.openSheet(`
-      <h3 class="sheet-title">Mark GoDaddy invoice sent</h3>
+      <h3 class="sheet-title">${resend ? 'Resend Stripe invoice' : 'Send a Stripe invoice?'}</h3>
       <p><strong>${esc(i.business || i.vendor_name || 'Vendor')}</strong> · ${esc(i.billing_period || '')}</p>
-      <p class="note">Mark this GoDaddy invoice as sent now? The send count and timestamps on the invoice are updated.</p>
-      <div class="sheet-actions"><button class="btn" data-sheet-close>Cancel</button><button class="btn primary" id="v2-bill-godaddy-go">Mark sent</button></div>`);
-    ctx.sheetEl.querySelector('#v2-bill-godaddy-go').onclick = () => {
+      <p class="note">Email ${esc(i.business || i.vendor_name || 'this vendor')} a Stripe invoice for the ${esc(i.billing_period || '')} balance of ${usd(dueOf(i))} now?${resend ? ' The previous Stripe invoice will be voided first, so the vendor only ever has one payable invoice.' : ''} Trinity Crafters Market is a Seastide Co. — the invoice and card charge will show Seastide.</p>
+      <div class="sheet-actions"><button class="btn" data-sheet-close>Cancel</button><button class="btn primary" id="v2-bill-stripe-go">${resend ? 'Resend invoice' : 'Send invoice'}</button></div>`);
+    ctx.sheetEl.querySelector('#v2-bill-stripe-go').onclick = () => {
       ctx.closeSheet();
-      mutate(() => miCall('godaddy-sent', { id: i.id }), 'GoDaddy invoice sent recorded.');
+      mutate(() => miCall('stripe-send', { id: i.id }), 'Stripe invoice sent.');
     };
   }
 
@@ -372,7 +400,7 @@ export function renderBilling(ctx, root) {
           status: card.querySelector('[data-f="status"]').value || 'draft',
           payment_method: card.querySelector('[data-f="method"]').value || ''
         }), 'Invoice updated.');
-        else if (act === 'godaddy') godaddySheet(inv);
+        else if (act === 'stripe') stripeSheet(inv);
         else if (act === 'record-payment') recordPaymentSheet(inv);
         else if (act === 'edit') editChargesSheet(inv);
         else if (act === 'print') window.open(printUrl(inv.id), '_blank');
