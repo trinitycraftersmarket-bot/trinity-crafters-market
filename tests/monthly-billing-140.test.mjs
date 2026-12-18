@@ -43,7 +43,8 @@ const STRIPE = read('server/stripe.mjs');
 test('§140 server: add-bill resurrects a cancelled row fresh instead of appending to it', () => {
   assert.ok(MI.includes("'monthly bill re-added after cancel'"), 'the resurrection has its own audit action');
   assert.ok(MI.includes("String(i.status||'').toLowerCase()==='cancelled'"), 'the cancelled branch keys on the existing row status');
-  assert.ok(MI.includes("items=${sql.json([item])},due_date=${due},status='draft'"), 'items are REPLACED with just the new item and status returns to draft');
+  assert.ok(MI.includes("items=${sql.json([item])},due_date=${dueNew},status='draft'"), 'items are REPLACED with just the new item and status returns to draft (§144: the fresh bill defaults its due date to the period 1st via dueNew)');
+  assert.ok(MI.includes('late_fee_exempt_at=null,late_fee_voided_at=null'), 'the §144 fee stamps are cleared too — a resurrected bill starts with a clean fee state');
   assert.ok(MI.includes('cancelled_at=null,cancel_reason=null'), 'the cancel stamps are cleared');
   assert.ok(MI.includes('monthly_bookings_cancelled_at=null'), "the ladder's claim stamp is cleared so the new bill can be laddered again");
   assert.ok(MI.includes('stripe_invoice_id=null'), 'the stale Stripe id is cleared (cancel already voided it, §138)');
@@ -123,9 +124,9 @@ test('§140 classic: same delete button and add → confirm → send flow, class
   assert.ok(addIx >= 0 && sendIx > addIx, 'classic add-bill precedes its stripe-send');
 });
 
-test('§140: v2 cache stamp is 20261217-143', () => {
-  assert.ok(BILLING.includes('?v=20261217-143'), 'billing.js imports carry the §140 stamp');
-  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261217-143'"), 'version.js carries the §140 stamp');
+test('§140: v2 cache stamp is 20261217-144', () => {
+  assert.ok(BILLING.includes('?v=20261217-144'), 'billing.js imports carry the §140 stamp');
+  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261217-144'"), 'version.js carries the §140 stamp');
 });
 
 // ------------------------------------------------- behavioral harness

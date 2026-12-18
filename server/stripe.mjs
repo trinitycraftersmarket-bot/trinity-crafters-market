@@ -214,6 +214,38 @@ export async function voidStripeInvoiceOnCancel(sql,actor,invoiceId,detail={}){
  return result;
 }
 
+// §144 (Scott, Dec 17, 2026): after a monthly bill's total changes
+// underneath an already-sent Stripe invoice — the automatic late fee
+// landing, an exemption clearing it, or a fee being voided — the
+// vendor must be able to pay the CORRECTED total, so the open Stripe
+// invoice is refreshed: void-and-resend at the current balance via
+// the §139 mechanics (createAndSendStripeInvoiceMonthly voids the old
+// invoice first). If nothing is owed anymore, the open invoice is
+// simply voided and the link cleared — the vendor must not be able to
+// pay money that is no longer due. Anything that isn't an open (or
+// never-sent draft) Stripe invoice is left alone: a PAID invoice's
+// money already moved and the settle path reconciles it. Returns an
+// outcome object; Stripe failures THROW so each caller can audit the
+// failure alongside its own change (the caller's change always stands
+// — a Stripe outage never blocks a fee, an exemption or a void).
+export async function refreshMonthlyStripeInvoice(sql,u,monthlyInvoiceId){
+ await ensureStripeColumns(sql);
+ const [i]=await sql`select * from market.vendor_invoices where id=${monthlyInvoiceId}`;
+ if(!i||!i.stripe_invoice_id)return {skipped:'no-invoice'};
+ const old=await fetchStripeInvoice(i.stripe_invoice_id);
+ if(!old)return {skipped:'unreachable'};
+ if(old.status!=='open'&&old.status!=='draft')return {skipped:'not-open',status:old.status};
+ const [paid]=await sql`select coalesce(sum(amount),0)::bigint as paid from market.vendor_payments where monthly_invoice_id=${i.id}`;
+ const balance=Math.max(0,Number(i.amount||0)-Number(i.discount||0)+Number(i.late_fee||0)-Number(paid?.paid||0));
+ if(balance<=0){
+  const v=await voidStripeInvoice(i.stripe_invoice_id);
+  if(v?.handled)await sql`update market.vendor_invoices set stripe_invoice_id=null,updated_at=now() where id=${i.id}`;
+  return {voidedOnly:true,balance:0};
+ }
+ const invoice=await createAndSendStripeInvoiceMonthly(sql,u,i.id);
+ return {resent:true,invoice_id:invoice.id,balance};
+}
+
 export async function stripeInvoiceStatus(invoiceId){
  if(!stripeConfigured()||!invoiceId)return null;
  try{const inv=await stripeRequest('/v1/invoices/'+encodeURIComponent(invoiceId));return inv.status||null;}catch{return null;}

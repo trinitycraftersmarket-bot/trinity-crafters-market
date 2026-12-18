@@ -6,10 +6,16 @@
 //
 //   the 1st (due date) — the due-date email, Scott's approved wording
 //     verbatim, claimed once by a send-once stamp on the invoice;
-//   the 3rd — a $25 late fee, applied once (late_fee_applied_at), and
+//   the 4th — a $10 late fee, applied once (late_fee_applied_at), and
 //     never re-applied after Scott zeroes/waives it (late_fee_waived_at
 //     records the waiver; the applied stamp alone also protects a
-//     zeroed fee);
+//     zeroed fee). §144 (Scott, Dec 17, 2026) revised §46's original
+//     $25-on-the-3rd fee to $10 on the 4th, added the exempt/void
+//     stamps as fee guards, and the void-and-resend of an open Stripe
+//     invoice at the corrected total — the §144-specific behavior
+//     (exempt/void actions, Stripe resends, Paid cash) is pinned in
+//     tests/monthly-latefee-144.test.mjs; this file tracks the ladder
+//     under the revised terms;
 //   the 5th — that month's bookings auto-cancel (existing cancel
 //     semantics + audit + waitlist scan), unless Scott marked a
 //     promised pay date on the invoice, which defers cancellation to
@@ -40,37 +46,40 @@ const BILLING = read('public/v2/js/billing.js');
 const CODIFY = read('database/codify-live-schema.sql');
 const PAT_EMAIL = 'pelalem@msn.com';
 
-const TERM = 'Monthly invoices are due on the 1st. A $25 late fee is added on the 3rd, and unpaid bookings are cancelled on the 5th. If you need more time, reply to your invoice email to arrange it.';
+const TERM = 'Monthly invoices are due on the 1st. A $10 late fee is added on the 4th, and unpaid bookings are cancelled on the 5th. If you need more time, reply to your invoice email to arrange it.';
 const dueBody = (name, month, total) =>
-  `Hi ${name} — your Trinity Crafters Market invoice for ${month}, totaling ${total}, was due on the 1st, and it isn't marked paid yet. If payment is already on its way, thank you, and please disregard this note.\n\nMonthly billing runs on a set schedule: a $25 late fee is added on the 3rd, and on the 5th, unpaid bookings for the month are cancelled and the spaces released. If you need more time, please reply to this email with the date you can pay, and I'll note it on your account and hold your spaces until then.\n\nThank you,\nScott — Trinity Crafters Market`;
+  `Hi ${name} — your Trinity Crafters Market invoice for ${month}, totaling ${total}, was due on the 1st, and it isn't marked paid yet. If payment is already on its way, thank you, and please disregard this note.\n\nMonthly billing runs on a set schedule: a $10 late fee is added on the 4th, and on the 5th, unpaid bookings for the month are cancelled and the spaces released. If you need more time, please reply to this email with the date you can pay, and I'll note it on your account and hold your spaces until then.\n\nThank you,\nScott — Trinity Crafters Market`;
 
 // ---------------------------------------------------------------- static pins
 function assertLadderPins(src) {
   assert.ok(src.includes('sweepMonthlyBillingLadder'), 'the sweep must define the §46 ladder');
   assert.ok(src.includes('await sweepMonthlyBillingLadder();'), 'the ladder must be wired into the hourly run');
-  assert.ok(!src.includes('async function applyMonthlyLateFees'), 'the legacy $10 fee function is replaced, not layered over');
-  assert.ok(!src.includes('late_fee=1000'), 'the legacy $10 amount is gone');
-  assert.ok(src.includes('late_fee=2500'), 'the §46 fee is $25');
-  for (const col of ['due_email_sent_at', 'promised_pay_date', 'late_fee_waived_at', 'monthly_bookings_cancelled_at'])
+  assert.ok(!src.includes('async function applyMonthlyLateFees'), 'the legacy fee function is replaced, not layered over');
+  assert.ok(!src.includes('late_fee=2500'), '§144 superseded the §46 $25 amount');
+  assert.ok(src.includes('late_fee=1000'), 'the §144 fee is $10');
+  assert.ok(src.includes('addDays(due,3)'), 'the §144 fee lands on the 4th (due + 3 days)');
+  for (const col of ['due_email_sent_at', 'promised_pay_date', 'late_fee_applied_at', 'late_fee_waived_at', 'late_fee_exempt_at', 'late_fee_voided_at', 'monthly_bookings_cancelled_at'])
     assert.ok(src.includes(`add column if not exists ${col}`), `vendor_invoices must gain ${col} (runtime add-column pattern)`);
   assert.ok(src.includes('monthly_billing_active'), 'the ladder gates on the monthly-billing vendor flag');
   assert.ok(src.includes('payment_reminder_exempt'), 'the ladder honors the §45 exemption (Pat)');
   // Scott's approved due-date email, verbatim (the struck line stays struck).
   assert.ok(src.includes('was due on the 1st, and it isn\'t marked paid yet. If payment is already on its way, thank you, and please disregard this note.'), 'due email paragraph 1 verbatim');
-  assert.ok(src.includes('Monthly billing runs on a set schedule: a $25 late fee is added on the 3rd, and on the 5th, unpaid bookings for the month are cancelled and the spaces released. If you need more time, please reply to this email with the date you can pay, and I\'ll note it on your account and hold your spaces until then.'), 'due email paragraph 2 verbatim');
+  assert.ok(src.includes('Monthly billing runs on a set schedule: a $10 late fee is added on the 4th, and on the 5th, unpaid bookings for the month are cancelled and the spaces released. If you need more time, please reply to this email with the date you can pay, and I\'ll note it on your account and hold your spaces until then.'), 'due email paragraph 2 verbatim');
   assert.ok(src.includes('Scott — Trinity Crafters Market'), 'the due email signs as Scott');
   assert.ok(!src.includes('so nobody has to chase anybody'), 'the line Scott struck stays struck');
-  // Fee once-only + waiver protection.
+  // Fee once-only + waiver/exempt/void protection.
   assert.ok(src.includes('late_fee_applied_at is null'), 'the fee claim requires the applied stamp to be empty');
   assert.ok(src.includes('late_fee_waived_at is null'), 'the fee claim requires no recorded waiver');
+  assert.ok(src.includes('late_fee_exempt_at is null'), 'the fee claim requires no exemption (§144)');
+  assert.ok(src.includes('late_fee_voided_at is null'), 'the fee claim requires no void (§144)');
   // Promised date defers cancellation.
   assert.ok(src.includes('promised_pay_date'), 'cancellation reads the promised pay date');
   assert.ok(src.includes('monthly billing bookings auto-cancelled'), 'booking cancellations audit');
-  assert.ok(src.includes('monthly invoice late fee applied'), 'the fee audits under the legacy action name');
+  assert.ok(src.includes("'late fee applied'"), 'the fee audits under the §144 action name');
   assert.ok(src.includes('monthly due-date email sent'), 'the due email audits');
 }
 
-test('§46: the sweep carries the ladder — verbatim email, $25 once-only fee, promise deferral, exemption', () => {
+test('§46: the sweep carries the ladder — verbatim email, $10 once-only fee (§144 terms), promise deferral, exemption', () => {
   assertLadderPins(SWEEP);
 });
 
@@ -123,6 +132,8 @@ test('§46: the new columns are codified in the live-schema file', () => {
     'alter table market.vendor_invoices add column if not exists due_email_sent_at timestamptz;',
     'alter table market.vendor_invoices add column if not exists promised_pay_date date;',
     'alter table market.vendor_invoices add column if not exists late_fee_waived_at timestamptz;',
+    'alter table market.vendor_invoices add column if not exists late_fee_exempt_at timestamptz;',
+    'alter table market.vendor_invoices add column if not exists late_fee_voided_at timestamptz;',
     'alter table market.vendor_invoices add column if not exists monthly_bookings_cancelled_at timestamptz;',
     'alter table market.vendor_profiles add column if not exists monthly_billing_active boolean not null default false;',
   ]) assert.ok(CODIFY.includes(stmt), `codify-live-schema.sql must carry: ${stmt}`);
@@ -152,7 +163,7 @@ const addDays = (ymd, n) => { const d = new Date(ymd + 'T12:00:00Z'); d.setUTCDa
 const monthOf = ymd => ymd.slice(0, 7);
 const monthLabel = period => new Date(period + '-01T12:00:00').toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
 const T = etToday();
-const DUE_TODAY = T, DUE_FEE = addDays(T, -2), DUE_CANCEL = addDays(T, -4), DUE_FUTURE = addDays(T, 1);
+const DUE_TODAY = T, DUE_DAY3 = addDays(T, -2), DUE_FEE = addDays(T, -3), DUE_CANCEL = addDays(T, -4), DUE_FUTURE = addDays(T, 1);
 
 // ---------------------------------------------------------------- sweep harness (§45 pattern)
 let sweep, sweepSql;
@@ -176,6 +187,7 @@ const stripeConfigured=()=>false;
 const fetchStripeInvoice=async()=>null;
 const settleStripeInvoicePaid=async()=>null;
 const voidStripeInvoiceOnCancel=async()=>null;
+const refreshMonthlyStripeInvoice=async()=>({skipped:'no-invoice'});
 const ensureStripeColumns=async()=>{};
 `;
   return (await import('data:text/javascript;base64,' + Buffer.from(mock + source).toString('base64'))).default;
@@ -197,7 +209,7 @@ async function freshSweepDb() {
     create table market.imported_attendees(id uuid primary key, event_id uuid, name text, business text, email text, space text, cancelled boolean not null default false, attendance_state text, stripe_invoice_id text, created_at timestamptz not null default now());
     create table market.imported_category_reservations(id uuid primary key default gen_random_uuid(), imported_attendee_id uuid);
     create table market.vendor_profiles(id uuid primary key default gen_random_uuid(), email text, monthly_billing_active boolean not null default false, payment_reminder_exempt boolean not null default false);
-    create table market.vendor_invoices(id uuid primary key, vendor_id uuid, vendor_email text, vendor_name text, business text, billing_period text, amount integer not null default 0, discount integer not null default 0, late_fee integer not null default 0, late_fee_applied_at timestamptz, items jsonb, due_date date, status text not null default 'draft', payment_method text, payment_reference text, payment_comment text, cancel_reason text, cancelled_at timestamptz, paid_at timestamptz, sent_at timestamptz, due_email_sent_at timestamptz, promised_pay_date date, late_fee_waived_at timestamptz, monthly_bookings_cancelled_at timestamptz, created_at timestamptz not null default now(), updated_at timestamptz not null default now());
+    create table market.vendor_invoices(id uuid primary key, vendor_id uuid, vendor_email text, vendor_name text, business text, billing_period text, amount integer not null default 0, discount integer not null default 0, late_fee integer not null default 0, late_fee_applied_at timestamptz, items jsonb, due_date date, status text not null default 'draft', payment_method text, payment_reference text, payment_comment text, cancel_reason text, cancelled_at timestamptz, paid_at timestamptz, sent_at timestamptz, due_email_sent_at timestamptz, promised_pay_date date, late_fee_waived_at timestamptz, late_fee_exempt_at timestamptz, late_fee_voided_at timestamptz, stripe_invoice_id text, monthly_bookings_cancelled_at timestamptz, created_at timestamptz not null default now(), updated_at timestamptz not null default now());
     create table market.vendor_payments(id uuid primary key default gen_random_uuid(), monthly_invoice_id uuid, vendor_id uuid, application_id uuid, booking_id uuid, imported_attendee_id uuid, amount integer not null, payment_method text, paid_at timestamptz, note text, recorded_by text, receipt_sent_at timestamptz, created_at timestamptz not null default now());
     create table market.vendor_surveys(id uuid primary key default gen_random_uuid(), event_id uuid, booking_id uuid, imported_attendee_id uuid, vendor_name text, business text, email text, token uuid default gen_random_uuid(), emailed_at timestamptz);
     create table market.shopper_rsvps(id uuid primary key default gen_random_uuid(), event_id uuid not null, user_id uuid not null, name text not null, email text not null, party_size integer not null, referral_source text not null, referral_group text not null default '', created_at timestamptz not null default now(), unique(event_id,user_id));`);
@@ -241,9 +253,11 @@ test.before(async () => {
   F.invEmail = await invoice(sweepSql, 'dana@example.com', 'Due Dana', DUE_TODAY);
   // Not yet due → nothing.
   F.invFuture = await invoice(sweepSql, 'dana@example.com', 'Due Dana', DUE_FUTURE);
-  // Fee rung (3rd), due email already sent.
+  // Fee rung (the 4th, §144), due email already sent.
   F.appFee = await appVendor(sweepSql, 'Fee Fred', 'fred@example.com');
   F.invFee = await invoice(sweepSql, 'fred@example.com', 'Fee Fred', DUE_FEE, { dueEmailedAt: new Date().toISOString() });
+  // On the 3rd the fee has NOT landed yet (§144: it lands on the 4th).
+  F.invDay3 = await invoice(sweepSql, 'fred@example.com', 'Fee Fred', DUE_DAY3, { dueEmailedAt: new Date().toISOString() });
   // Waived fee (applied then zeroed by Scott, waiver stamped) → never re-applied.
   F.invWaived = await invoice(sweepSql, 'fred@example.com', 'Fee Fred', DUE_FEE, { appliedAt: new Date().toISOString(), waivedAt: new Date().toISOString(), dueEmailedAt: new Date().toISOString() });
   // Zeroed fee with only the applied stamp → also never re-applied.
@@ -311,22 +325,28 @@ test('§46 (behavioral): an invoice not yet due gets nothing', async () => {
   assert.equal(Number(row.late_fee), 0);
 });
 
-test('§46 (behavioral): on the 3rd the $25 fee applies once', async () => {
+test('§46 (behavioral): on the 4th the $10 fee applies once (§144 terms)', async () => {
   const row = await invRow(F.invFee);
-  assert.equal(Number(row.late_fee), 2500, 'the fee is $25');
+  assert.equal(Number(row.late_fee), 1000, 'the fee is $10');
   assert.ok(row.late_fee_applied_at, 'the applied stamp is set');
-  const audits = await sweepSql`select * from market.audit where action='monthly invoice late fee applied' and detail->>'invoice_id'=${F.invFee}`;
+  const audits = await sweepSql`select * from market.audit where action='late fee applied' and detail->>'invoice_id'=${F.invFee}`;
   assert.equal(audits.length, 1, 'the fee audits once');
-  assert.equal(audits[0].detail.amount, 2500);
+  assert.equal(audits[0].detail.amount, 1000);
   await sweep();
   const again = await invRow(F.invFee);
-  assert.equal(Number(again.late_fee), 2500, 're-runs never stack the fee');
+  assert.equal(Number(again.late_fee), 1000, 're-runs never stack the fee');
+});
+
+test('§46 (behavioral): on the 3rd the fee has not landed yet (§144)', async () => {
+  const row = await invRow(F.invDay3);
+  assert.equal(Number(row.late_fee), 0, 'due + 2 days is still inside the grace window');
+  assert.equal(row.late_fee_applied_at, null);
 });
 
 test('§46 (behavioral): a fee Scott waived or zeroed is never re-applied', async () => {
   assert.equal(Number((await invRow(F.invWaived)).late_fee), 0, 'the waived fee stays $0');
   assert.equal(Number((await invRow(F.invZeroed)).late_fee), 0, 'a zeroed fee stays $0 (the applied stamp alone protects it)');
-  const audits = await sweepSql`select * from market.audit where action='monthly invoice late fee applied' and detail->>'invoice_id' in (${F.invWaived},${F.invZeroed})`;
+  const audits = await sweepSql`select * from market.audit where action='late fee applied' and detail->>'invoice_id' in (${F.invWaived},${F.invZeroed})`;
   assert.equal(audits.length, 0, 'no new fee audit for waived/zeroed invoices');
 });
 
@@ -350,7 +370,7 @@ test('§46 (behavioral): a promised pay date defers cancellation past the 5th �
   assert.equal((await bkRow(F.bkPromise)).status, 'approved', 'the promised vendor keeps their spot');
   const row = await invRow(F.invPromise);
   assert.equal(row.monthly_bookings_cancelled_at, null, 'no cancel stamp while the promise runs');
-  assert.equal(Number(row.late_fee), 2500, 'the 3rd fee is not deferred by a promise');
+  assert.equal(Number(row.late_fee), 1000, 'the 4th fee is not deferred by a promise');
 });
 
 test('§46 (behavioral): once the promised date passes, cancellation proceeds', async () => {
@@ -382,7 +402,7 @@ test('§46 (behavioral): paid and ledger-settled invoices are exempt; a partial 
 
 test('§46 (behavioral): an unflagged vendor gets no rungs — the legacy fee is gone', async () => {
   const row = await invRow(F.invPlain);
-  assert.equal(Number(row.late_fee), 0, 'no $10 legacy fee, no $25 ladder fee');
+  assert.equal(Number(row.late_fee), 0, 'no legacy fee, no ladder fee');
   assert.equal(row.due_email_sent_at, null);
   assert.equal(mailTo('paula@example.com').length, 0);
 });
@@ -410,6 +430,8 @@ const flushMail=async()=>{await globalThis.__db.query('update market.outbox set 
 const audit=async(tx,u,action,detail)=>{globalThis.__audits.push([action,detail]);};
 const stripeConfigured=()=>false;
 const createAndSendStripeInvoiceMonthly=async()=>{throw Error('Stripe is not connected yet.');};
+const voidStripeInvoiceOnCancel=async()=>null;
+const refreshMonthlyStripeInvoice=async()=>({skipped:'no-invoice'});
 const SEASTIDE_NOTE='Trinity Crafters Market is a Seastide Co. — your invoice and card charge will show Seastide.';
 `;
   ({ default: handler } = await import('data:text/javascript;base64,' + Buffer.from(mock + source).toString('base64')));

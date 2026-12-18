@@ -1,7 +1,7 @@
 import {ready,db,flushMail,queue,audit,supa} from '../../server/core.mjs';
 import {syncCalendar} from '../../server/sync.mjs';
 import {scanAllFutureWaitlists,scanWaitlist,sweepWaitlist} from '../../server/waitlist.mjs';
-import {stripeConfigured,fetchStripeInvoice,settleStripeInvoicePaid,voidStripeInvoiceOnCancel,ensureStripeColumns} from '../../server/stripe.mjs';
+import {stripeConfigured,fetchStripeInvoice,settleStripeInvoicePaid,voidStripeInvoiceOnCancel,ensureStripeColumns,refreshMonthlyStripeInvoice} from '../../server/stripe.mjs';
 
 const dateOnly=v=>{
  const ymd=v instanceof Date?v.toISOString().slice(0,10):(String(v??'').match(/\d{4}-\d{2}-\d{2}/)?.[0]||'');
@@ -190,17 +190,22 @@ async function handleHeldPayments(){
 // billing period's 1st when no due_date is stored):
 //   due date — the due-date email (Scott's approved wording, verbatim),
 //     claimed once by the due_email_sent_at stamp (§35 pattern);
-//   due + 2 days (the 3rd) — a $25 late fee, applied ONCE
+//   due + 3 days (the 4th) — a $10 late fee, applied ONCE
 //     (late_fee_applied_at), and never re-applied after Scott zeroes
 //     it: zeroing an applied fee stamps late_fee_waived_at (the waiver
 //     record, written by the monthly-invoices update action), and the
-//     applied stamp alone also protects a zeroed fee;
+//     applied stamp alone also protects a zeroed fee. (§144, Scott,
+//     Dec 17, 2026 revised the fee from §46's $25 on the 3rd, and
+//     added the exempt stamp — Scott approved an extension — and the
+//     void stamp — error correction — both of which also block the
+//     fee, plus the void-and-resend of an open Stripe invoice at the
+//     corrected total so the fee stays collectible.)
 //   due + 4 days (the 5th) — that month's bookings auto-cancel (the
 //     legacy cancel semantics: status + hold cleared, audit, waitlist
 //     scan; imported spots release the same way vendor-credit cancels
 //     them), unless Scott marked a promised pay date on the invoice —
 //     cancellation then holds off until that date. A promise defers
-//     cancellation only; the fee still lands on the 3rd.
+//     cancellation only; the fee still lands on the 4th.
 // §45's payment_reminder_exempt vendors (Pat's Potions — pays on the
 // 1st by arrangement) are out of every rung. Partial payments (§49)
 // count through the ledger: balance > 0 is "unpaid"; a ledger-settled
@@ -218,7 +223,14 @@ async function ensureMonthlyBillingLadder(){
  await sql`alter table market.vendor_invoices add column if not exists billing_period text, add column if not exists amount integer not null default 0, add column if not exists discount integer not null default 0, add column if not exists vendor_name text, add column if not exists business text`;
  await sql`alter table market.vendor_invoices add column if not exists due_email_sent_at timestamptz`;
  await sql`alter table market.vendor_invoices add column if not exists promised_pay_date date`;
+ await sql`alter table market.vendor_invoices add column if not exists late_fee_applied_at timestamptz`;
  await sql`alter table market.vendor_invoices add column if not exists late_fee_waived_at timestamptz`;
+ await sql`alter table market.vendor_invoices add column if not exists late_fee_exempt_at timestamptz`;
+ await sql`alter table market.vendor_invoices add column if not exists late_fee_voided_at timestamptz`;
+ // §144: the ladder selects read vi.stripe_invoice_id (the fee rung
+ // refreshes an open Stripe invoice at the corrected total) — the
+ // ladder's own ensure guarantees it, like the columns above.
+ await sql`alter table market.vendor_invoices add column if not exists stripe_invoice_id text`;
  await sql`alter table market.vendor_invoices add column if not exists monthly_bookings_cancelled_at timestamptz`;
  try{
   const [t]=await sql`select to_regclass('market.vendor_profiles') as reg`;
@@ -242,7 +254,7 @@ async function sweepMonthlyBillingLadder(){
  const addDays=(ymd,n)=>{const d=new Date(ymd+'T12:00:00Z');d.setUTCDate(d.getUTCDate()+n);return d.toISOString().slice(0,10);};
  const byId=new Map();
  const appRows=await sql`
-  select vi.id,vi.vendor_email,vi.vendor_name,vi.business,vi.billing_period,vi.amount,vi.discount,vi.late_fee,vi.late_fee_applied_at,vi.late_fee_waived_at,vi.due_email_sent_at,vi.promised_pay_date,vi.monthly_bookings_cancelled_at,vi.status,
+  select vi.id,vi.vendor_email,vi.vendor_name,vi.business,vi.billing_period,vi.amount,vi.discount,vi.late_fee,vi.late_fee_applied_at,vi.late_fee_waived_at,vi.late_fee_exempt_at,vi.late_fee_voided_at,vi.stripe_invoice_id,vi.due_email_sent_at,vi.promised_pay_date,vi.monthly_bookings_cancelled_at,vi.status,
     coalesce(vi.due_date,(nullif(vi.billing_period,'')||'-01')::date) as due_on
   from market.vendor_invoices vi
   where vi.status not in ('paid','cancelled')
@@ -252,7 +264,7 @@ async function sweepMonthlyBillingLadder(){
  for(const r of appRows)byId.set(String(r.id),r);
  if(hasProfiles){
   const profileRows=await sql`
-   select vi.id,vi.vendor_email,vi.vendor_name,vi.business,vi.billing_period,vi.amount,vi.discount,vi.late_fee,vi.late_fee_applied_at,vi.late_fee_waived_at,vi.due_email_sent_at,vi.promised_pay_date,vi.monthly_bookings_cancelled_at,vi.status,
+   select vi.id,vi.vendor_email,vi.vendor_name,vi.business,vi.billing_period,vi.amount,vi.discount,vi.late_fee,vi.late_fee_applied_at,vi.late_fee_waived_at,vi.late_fee_exempt_at,vi.late_fee_voided_at,vi.stripe_invoice_id,vi.due_email_sent_at,vi.promised_pay_date,vi.monthly_bookings_cancelled_at,vi.status,
      coalesce(vi.due_date,(nullif(vi.billing_period,'')||'-01')::date) as due_on
    from market.vendor_invoices vi
    where vi.status not in ('paid','cancelled')
@@ -273,6 +285,40 @@ async function sweepMonthlyBillingLadder(){
   }
   const balance=Math.max(0,Number(vi.amount||0)-Number(vi.discount||0)+Number(vi.late_fee||0)-paidSum);
   if(balance<=0)continue;
+  // §144 late-fee rung (Scott, Dec 17, 2026): once a bill is more
+  // than 3 days past due — due on the 1st, the fee lands on the
+  // 4th — a $10 fee is added, ONCE per bill, whenever any balance is
+  // still owing (a partial payment does not dodge it). This rung
+  // runs BEFORE the cancel rung on purpose: the fee is owed from
+  // the 4th even if the bookings cancel on the 5th, and a promised
+  // pay date defers cancellation only, never the fee. The fee never
+  // lands when the bill was exempted by Scott
+  // (late_fee_exempt_at), the fee was already applied
+  // (late_fee_applied_at — which also protects a fee Scott later
+  // zeroed by hand), it was waived (late_fee_waived_at) or voided
+  // (late_fee_voided_at), or any late fee is already on the bill —
+  // a fee Scott set by hand counts as already-feed and is never
+  // stomped. (§46's original $25-on-the-3rd terms are superseded by
+  // §144; the rest of the ladder is unchanged.)
+  if(today>=addDays(due,3)&&!vi.late_fee_applied_at&&!vi.late_fee_waived_at&&!vi.late_fee_exempt_at&&!vi.late_fee_voided_at&&Number(vi.late_fee||0)===0){
+   const claimed=await sql`update market.vendor_invoices set late_fee=1000,late_fee_applied_at=now(),updated_at=now() where id=${vi.id} and late_fee_applied_at is null and late_fee_waived_at is null and late_fee_exempt_at is null and late_fee_voided_at is null and late_fee=0 and status not in ('paid','cancelled') returning id`;
+   if(claimed.length){
+    vi.late_fee=1000;vi.late_fee_applied_at=new Date();
+    await audit(sql,'system','late fee applied',{invoice_id:vi.id,amount:1000,due_date:due});
+    // §144: if an open Stripe invoice is out for this bill, the
+    // vendor must be able to pay the new total — void-and-resend it
+    // at the corrected total (§139 mechanics). A Stripe failure
+    // never blocks the fee: it is audited and the fee stands.
+    if(vi.stripe_invoice_id&&stripeConfigured()){
+     try{
+      const out=await refreshMonthlyStripeInvoice(sql,'system',vi.id);
+      if(out&&(out.resent||out.voidedOnly))await audit(sql,'system','stripe invoice resent for late fee',{invoice_id:vi.id,trigger:'applied',...(out.invoice_id?{stripe_invoice_id:out.invoice_id}:{}),balance:out.balance});
+     }catch(e){
+      try{await audit(sql,'system','stripe invoice resend failed',{invoice_id:vi.id,trigger:'applied',error:String(e.message||e).slice(0,500)});}catch{}
+     }
+    }
+   }
+  }
   const name=vi.vendor_name||vi.business||'Vendor';
   const month=new Date(period+'-01T12:00:00').toLocaleDateString('en-US',{month:'long',year:'numeric'});
   const promised=vi.promised_pay_date?ymdOf(vi.promised_pay_date):null;
@@ -318,17 +364,13 @@ async function sweepMonthlyBillingLadder(){
   }
   if(today>=due&&!vi.due_email_sent_at){
    const total='$'+((Number(vi.amount||0)-Number(vi.discount||0)+Number(vi.late_fee||0))/100).toFixed(2);
-   const body=`Hi ${name} — your Trinity Crafters Market invoice for ${month}, totaling ${total}, was due on the 1st, and it isn't marked paid yet. If payment is already on its way, thank you, and please disregard this note.\n\nMonthly billing runs on a set schedule: a $25 late fee is added on the 3rd, and on the 5th, unpaid bookings for the month are cancelled and the spaces released. If you need more time, please reply to this email with the date you can pay, and I'll note it on your account and hold your spaces until then.\n\nThank you,\nScott — Trinity Crafters Market`;
+   const body=`Hi ${name} — your Trinity Crafters Market invoice for ${month}, totaling ${total}, was due on the 1st, and it isn't marked paid yet. If payment is already on its way, thank you, and please disregard this note.\n\nMonthly billing runs on a set schedule: a $10 late fee is added on the 4th, and on the 5th, unpaid bookings for the month are cancelled and the spaces released. If you need more time, please reply to this email with the date you can pay, and I'll note it on your account and hold your spaces until then.\n\nThank you,\nScott — Trinity Crafters Market`;
    await sql.begin(async tx=>{
     const claimed=await tx`update market.vendor_invoices set due_email_sent_at=now() where id=${vi.id} and due_email_sent_at is null returning id`;
     if(!claimed.length)return;
     await queue(tx,vi.vendor_email,`Your Trinity Crafters Market invoice for ${month} was due on the 1st`,body);
     await audit(tx,'system','monthly due-date email sent',{invoice_id:vi.id,period,due_date:due});
    });
-  }
-  if(today>=addDays(due,2)&&!vi.late_fee_applied_at&&!vi.late_fee_waived_at&&Number(vi.late_fee||0)===0){
-   const claimed=await sql`update market.vendor_invoices set late_fee=2500,late_fee_applied_at=now(),updated_at=now() where id=${vi.id} and late_fee_applied_at is null and late_fee_waived_at is null and late_fee=0 and status not in ('paid','cancelled') returning id`;
-   if(claimed.length)await audit(sql,'system','monthly invoice late fee applied',{invoice_id:vi.id,amount:2500,due_date:due});
   }
  }
 }

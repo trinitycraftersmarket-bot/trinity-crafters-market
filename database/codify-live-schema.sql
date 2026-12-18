@@ -580,6 +580,15 @@ end $$;
 alter table market.vendor_invoices add column if not exists due_email_sent_at timestamptz;
 alter table market.vendor_invoices add column if not exists promised_pay_date date;
 alter table market.vendor_invoices add column if not exists late_fee_waived_at timestamptz;
+-- §144 (Scott, Dec 17, 2026): the late-fee exemption stamp (Scott
+-- approved an extension — the maintenance sweep never fees an
+-- exempt bill; exempting after the fee landed clears it as a waiver)
+-- and the void stamp (the fee was charged in error and removed; the
+-- sweep never re-applies it). Both are also added at runtime by
+-- monthly-invoices.mjs (ensureInvoiceColumns / the add-bill heal)
+-- and maintenance.mjs (ensureMonthlyBillingLadder).
+alter table market.vendor_invoices add column if not exists late_fee_exempt_at timestamptz;
+alter table market.vendor_invoices add column if not exists late_fee_voided_at timestamptz;
 alter table market.vendor_invoices add column if not exists monthly_bookings_cancelled_at timestamptz;
 do $$
 begin

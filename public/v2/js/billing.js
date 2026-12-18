@@ -2,7 +2,8 @@
 // edit charges, send Stripe invoices, print and email. Native v2
 // port of the classic Monthly Billing panel (organizer-tools): same
 // monthly-invoices function, same actions (list / add-bill / update /
-// cancel / delete / edit-item / delete-item / email / stripe-send / print), same due math
+// cancel / delete / edit-item / delete-item / email / stripe-send / print /
+// exempt-late-fee / void-late-fee (§144)), same due math
 // (amount − discount + late fee; cancelled invoices are due $0). The
 // classic filters only show/hide invoice cards — here they re-render
 // just the list, so the Add Bill form is never disturbed.
@@ -10,13 +11,27 @@
 // email-receipt against the shared vendor_payments ledger. Due is the
 // BALANCE (total − paid_total, which the list attaches per invoice); a
 // partially covered invoice carries the stored status 'partial'.
-import { api, esc, getToken, nice } from './api.js?v=20261217-143';
-import { monthlyRoster, rosterPrefill, cleanEmail } from './roster.js?v=20261217-143';
+import { api, esc, getToken, nice } from './api.js?v=20261217-144';
+import { monthlyRoster, rosterPrefill, cleanEmail } from './roster.js?v=20261217-144';
 
 const usd = n => '$' + (Number(n || 0) / 100).toFixed(2);
 const DISCOUNT_REASONS = ['Barter', 'Free day', 'Credit applied', 'Rate adjustment', 'Tumbler credit', 'Other'];
 const monthLabel = m => new Date(m + '-01T12:00:00').toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
 const dueOf = i => i.status === 'cancelled' ? 0 : Math.max(0, Number(i.amount || 0) - Number(i.discount || 0) + Number(i.late_fee || 0) - Number(i.paid_total || 0));
+// §144 (Scott, Dec 17, 2026) — the bill card's plain-language
+// late-fee state, shown right under the Late fee ($) field: none yet
+// (with the rule) / applied $10 on <date> / exempted / waived /
+// voided. A fee with no applied stamp was set by hand in the field
+// above; the automation never stomps a hand-set fee.
+const lateFeeNote = i => {
+  const d = v => v ? new Date(v).toLocaleDateString('en-US', { timeZone: 'America/New_York' }) : '';
+  if (i.late_fee_exempt_at) return `<p class="note"><strong>Late fee:</strong> Exempt — Scott approved an extension on ${esc(d(i.late_fee_exempt_at))}; no automatic late fee will be charged on this bill.${Number(i.late_fee || 0) ? ' A fee set by hand in the field above still applies.' : ''}</p>`;
+  if (Number(i.late_fee || 0) > 0) return `<p class="note"><strong>Late fee:</strong> ${usd(i.late_fee)} applied${i.late_fee_applied_at ? ' on ' + esc(d(i.late_fee_applied_at)) : ' (set by hand)'}. “Void late fee” below removes it as an error; “Exempt late fee” forgives it as an approved extension.</p>`;
+  if (i.late_fee_voided_at) return `<p class="note"><strong>Late fee:</strong> Voided on ${esc(d(i.late_fee_voided_at))} — removed as an error; it will not be re-applied.</p>`;
+  if (i.late_fee_waived_at) return `<p class="note"><strong>Late fee:</strong> Waived — the automatic $10 fee will not be re-applied to this invoice. Set a fee above to charge one manually.</p>`;
+  if (i.status !== 'paid' && i.status !== 'cancelled') return `<p class="note"><strong>Late fee:</strong> None yet — a $10 fee is added automatically on the 4th if a balance is still owed.</p>`;
+  return '';
+};
 // §141: 'GoDaddy Invoice' is gone from the new-payment methods —
 // GoDaddy invoicing was retired in §137. 'GoDaddy Payments' (the
 // in-person terminal) stays. Historical payments recorded as
@@ -287,7 +302,7 @@ export function renderBilling(ctx, root) {
       <p class="note">Subtotal: ${usd(i.amount)} · Discount: ${usd(i.discount || 0)}${Number(i.paid_total || 0) ? ` · Paid: ${usd(i.paid_total)}` : ''} · <strong>${Number(i.paid_total || 0) ? 'Balance' : 'Due'}: ${usd(dueOf(i))}</strong></p>
       <label class="sheet-field">Discount ($)<input type="number" min="0" step="0.01" data-f="discount" value="${esc(fVal('discount', (Number(i.discount || 0) / 100).toFixed(2)))}"></label>
       <label class="sheet-field">Late fee ($)<input type="number" min="0" step="0.01" data-f="latefee" value="${esc(fVal('latefee', (Number(i.late_fee || 0) / 100).toFixed(2)))}"></label>
-      ${i.late_fee_waived_at ? `<p class="note">Late fee waived — the automatic $25 fee will not be re-applied to this invoice. Set a fee above to charge one manually.</p>` : ''}
+      ${lateFeeNote(i)}
       <label class="sheet-field">Promised pay date<input type="date" data-f="promised" value="${esc(fVal('promised', i.promised_pay_date ? String(i.promised_pay_date).slice(0, 10) : ''))}"></label>
       ${i.promised_pay_date ? `<p class="note">A promised pay date is set — the automatic cancellation holds off until then. Clear the date and save to remove it.</p>` : ''}
       ${i.due_email_sent_at ? `<p class="note"><strong>Due-date email:</strong> Sent ${esc(new Date(i.due_email_sent_at).toLocaleString('en-US', { timeZone: 'America/New_York' }))}</p>` : ''}
@@ -310,6 +325,9 @@ export function renderBilling(ctx, root) {
       <div class="vendor-actions">
         <button class="btn primary small" data-bill-act="save">Save Changes</button>
         ${i.status !== 'paid' && i.status !== 'cancelled' ? '<button class="btn small" data-bill-act="record-payment">Record payment</button>' : ''}
+        ${i.status !== 'paid' && i.status !== 'cancelled' && dueOf(i) > 0 ? '<button class="btn small" data-bill-act="paid-cash">Paid cash</button>' : ''}
+        ${i.status !== 'paid' && i.status !== 'cancelled' && !i.late_fee_exempt_at ? '<button class="btn small" data-bill-act="exempt-fee">Exempt late fee</button>' : ''}
+        ${Number(i.late_fee || 0) > 0 && i.status !== 'cancelled' && !i.late_fee_exempt_at ? '<button class="btn small" data-bill-act="void-fee">Void late fee</button>' : ''}
         ${i.status !== 'paid' && i.status !== 'cancelled' ? (stripeOn() ? `<button class="btn small" data-bill-act="stripe">${i.stripe_invoice_id ? 'Resend Stripe invoice' : 'Send Stripe invoice'}</button>` : '<span class="note">Stripe is not connected yet — invoices can\'t be sent until Stripe is connected.</span>') : ''}
         <button class="btn small" data-bill-act="edit">Edit Charges</button>
         <button class="btn small" data-bill-act="print">Print</button>
@@ -523,6 +541,59 @@ export function renderBilling(ctx, root) {
       mutate(() => miCall('record-payment', { id: i.id, amount: Number(f.get('amount')), payment_method: f.get('payment_method'), comment: f.get('comment') }), 'Payment recorded.');
     };
   }
+  // §144 (Scott, Dec 17, 2026: "add it to all monthly bills so I
+  // don't have issue") — Paid cash: one tap records a Cash payment
+  // for the FULL current balance through the existing record-payment
+  // machinery. The confirm shows the exact balance. If a Stripe
+  // invoice is open for this bill it is deliberately left alone —
+  // Scott collected the cash in person.
+  function paidCashSheet(i) {
+    const bal = dueOf(i);
+    ctx.openSheet(`
+      <h3 class="sheet-title">Paid in cash?</h3>
+      <p><strong>${esc(i.business || i.vendor_name || 'Vendor')}</strong> · ${esc(i.billing_period || '')}</p>
+      <p class="note">Record a cash payment of <strong>${usd(bal)}</strong> — the full balance on this bill — and mark it paid?${i.stripe_invoice_id ? ' This bill also has a Stripe invoice out; it is left as-is.' : ''}</p>
+      <div class="sheet-actions"><button class="btn" data-sheet-close>Not yet</button><button class="btn primary" id="v2-bill-cash-go">Paid cash — ${usd(bal)}</button></div>`);
+    ctx.sheetEl.querySelector('#v2-bill-cash-go').onclick = () => {
+      ctx.closeSheet();
+      mutate(() => miCall('record-payment', { id: i.id, amount: Number((bal / 100).toFixed(2)), payment_method: 'Cash' }), 'Paid in cash — ' + usd(bal) + ' recorded.');
+    };
+  }
+  // §144 — Exempt late fee: Scott approved an extension. Before the
+  // fee lands, the exemption means it never applies; after it landed,
+  // exempting clears it as a waiver. An optional promised pay date
+  // rides along (it also holds off the automatic cancellation).
+  function exemptFeeSheet(i) {
+    const hadFee = Number(i.late_fee || 0) > 0;
+    ctx.openSheet(`
+      <h3 class="sheet-title">Exempt late fee</h3>
+      <p><strong>${esc(i.business || i.vendor_name || 'Vendor')}</strong> · ${esc(i.billing_period || '')}</p>
+      <p class="note">${hadFee ? `This clears the ${usd(i.late_fee)} late fee on this bill as an approved extension (recorded as waived), and no automatic late fee will be charged on this bill again.` : 'No automatic late fee will be charged on this bill — use this when you have approved more time to pay.'}${i.stripe_invoice_id && hadFee ? ' The Stripe invoice out for this bill will be resent at the lower total.' : ''}</p>
+      <form id="v2-bill-exempt-form">
+        <label class="sheet-field">Promised pay date (optional)<input type="date" name="promised_pay_date" value="${i.promised_pay_date ? esc(String(i.promised_pay_date).slice(0, 10)) : ''}"></label>
+        <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Cancel</button><button class="btn primary">Exempt late fee</button></div>
+      </form>`);
+    ctx.sheetEl.querySelector('#v2-bill-exempt-form').onsubmit = e => {
+      e.preventDefault();
+      const promised = String(new FormData(e.target).get('promised_pay_date') || '').trim();
+      ctx.closeSheet();
+      mutate(() => miCall('exempt-late-fee', { id: i.id, ...(promised ? { promised_pay_date: promised } : {}) }), 'Late fee exempted for ' + (i.business || i.vendor_name || 'this vendor') + '.');
+    };
+  }
+  // §144 — Void late fee: the error correction (distinct from
+  // exempting). Removes the fee entirely; the sweep will not
+  // re-apply it, and the audit keeps the record.
+  function voidFeeSheet(i) {
+    ctx.openSheet(`
+      <h3 class="sheet-title">Void late fee?</h3>
+      <p><strong>${esc(i.business || i.vendor_name || 'Vendor')}</strong> · ${esc(i.billing_period || '')}</p>
+      <p class="note">Remove the ${usd(i.late_fee)} late fee from this bill entirely — use this when the fee was charged in error. It will not be re-applied.${i.stripe_invoice_id ? ' The Stripe invoice out for this bill will be resent at the lower total.' : ''}</p>
+      <div class="sheet-actions"><button class="btn" data-sheet-close>Keep fee</button><button class="btn danger" id="v2-bill-voidfee-go">Void late fee</button></div>`);
+    ctx.sheetEl.querySelector('#v2-bill-voidfee-go').onclick = () => {
+      ctx.closeSheet();
+      mutate(() => miCall('void-late-fee', { id: i.id }), 'Late fee voided.');
+    };
+  }
   // §139: send (or re-send) the bill as a Stripe invoice — the same
   // confirm wording pattern as the Invoice Center's mi-stripe. A
   // re-send voids the previous Stripe invoice server-side first, so
@@ -629,6 +700,9 @@ export function renderBilling(ctx, root) {
         }), 'Invoice updated.');
         else if (act === 'stripe') stripeSheet(inv);
         else if (act === 'record-payment') recordPaymentSheet(inv);
+        else if (act === 'paid-cash') paidCashSheet(inv);
+        else if (act === 'exempt-fee') exemptFeeSheet(inv);
+        else if (act === 'void-fee') voidFeeSheet(inv);
         else if (act === 'edit') editChargesSheet(inv);
         else if (act === 'print') window.open(printUrl(inv.id), '_blank');
         else if (act === 'email') mutate(() => miCall('email', { id: inv.id }), 'Invoice emailed to ' + (inv.vendor_email || 'the vendor') + '.');
