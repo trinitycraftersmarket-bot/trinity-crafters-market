@@ -10,13 +10,16 @@
 //     stay ticked with the server's reason so they can be fixed and
 //     re-saved without re-doing the successes.
 //   - Cash and credit card bookings are recorded as paid; Monthly Billing
-//     records an amount due. Each booked date gets its own confirmation
+//     records an amount due; Stripe invoice (Dec 17, 2026) records an
+//     amount due and emails the vendor a Stripe invoice — the record
+//     flips to PAID automatically when they pay (Stripe webhook).
+//     Each booked date gets its own confirmation
 //     email from the server.
 //   - Credit card is ONE date at a time: the server verifies the GoDaddy
 //     charge against the booking amount, so a combined multi-date charge
 //     can never match. The amount override is editable only for a single
 //     date; for several dates it shows the combined total, read-only.
-import { esc, getToken, nice } from './api.js?v=20261205-133';
+import { esc, getToken, nice } from './api.js?v=20261217-137';
 
 // The legacy panel shows cents ($45.00); keep that exact formatting here.
 const usd = n => '$' + (Number(n || 0) / 100).toFixed(2);
@@ -50,7 +53,7 @@ export function renderManualBooking(ctx, root) {
   function drawForm(d) {
     slot.innerHTML = `
     <section class="card">
-      <p class="note">Cash and credit card bookings are recorded as paid; Monthly Billing records an amount due. Tick every market date to book — saving books them all and sends a booking confirmation email for each date.</p>
+      <p class="note">Cash and credit card bookings are recorded as paid; Monthly Billing and Stripe invoice record an amount due. With Stripe invoice, the vendor is emailed a Stripe invoice to pay by card — Trinity Crafters Market is a Seastide Co., so the invoice and card charge will show Seastide — and the booking is marked paid automatically when they pay. Tick every market date to book — saving books them all and sends a booking confirmation email for each date.</p>
       <div id="v2-mb-result"></div>
       <form id="v2-mb-form">
         <label class="sheet-field">Search existing vendors<input id="v2-mb-search" type="search" autocomplete="off" placeholder="Name, business, email or phone"></label>
@@ -75,8 +78,8 @@ export function renderManualBooking(ctx, root) {
           </div>
           <p class="note" id="v2-mb-summary">No dates ticked yet.</p>
         </fieldset>
-        <label class="sheet-field">Payment method<select name="payment_method" required><option value="cash">Cash</option><option value="credit card">Credit card</option><option value="monthly billing">Monthly Billing</option></select></label>
-        <label class="sheet-field">Amount paid ($)<input name="amount" type="number" min="0" step="0.01" required></label>
+        <label class="sheet-field">Payment method<select name="payment_method" required><option value="cash">Cash</option><option value="credit card">Credit card</option><option value="monthly billing">Monthly Billing</option><option value="stripe invoice">Stripe invoice (email)</option></select></label>
+        <label class="sheet-field">Amount ($)<input name="amount" type="number" min="0" step="0.01" required></label>
         <div id="v2-mb-cardbox" class="card content-card" hidden>
           <h3 class="section-title first">Credit card payment</h3>
           <p class="note" id="v2-mb-card-amount">Process this card securely with GoDaddy Payments. Card details are never entered or stored on this website.</p>
@@ -188,9 +191,9 @@ export function renderManualBooking(ctx, root) {
       summary.textContent = sel.length ? sel.length + ' date' + (sel.length === 1 ? '' : 's') + ' ticked — total ' + usd(total) + '.' + (regApplied ? ' Regular vendor rate applied.' : '') : 'No dates ticked yet.';
       note.textContent = !sel.length ? 'Tick at least one market date.'
         : sel.length > 1 ? 'Each ticked date is booked at its own rate for the space picked on its row; the amount above is the combined total.'
-          + (form.elements.namedItem('payment_method').value === 'monthly billing' ? ' Monthly Billing selected — an amount due is recorded per date.' : isCard ? ' Credit card bookings are one date at a time so the GoDaddy charge matches the booking.' : '')
+          + (form.elements.namedItem('payment_method').value === 'monthly billing' ? ' Monthly Billing selected — an amount due is recorded per date.' : form.elements.namedItem('payment_method').value === 'stripe invoice' ? ' Stripe invoice selected — each date gets its own emailed Stripe invoice.' : isCard ? ' Credit card bookings are one date at a time so the GoDaddy charge matches the booking.' : '')
         : 'Current ' + sel[0].space.value.toLowerCase() + ' rate: ' + usd(rowCents(sel[0])) + '. '
-          + (form.elements.namedItem('payment_method').value === 'monthly billing' ? 'Monthly Billing selected — an invoice will go out; this is the amount due.' : isCard ? 'Credit card selected — process the payment above before saving.' : 'You can change the amount if needed.');
+          + (form.elements.namedItem('payment_method').value === 'monthly billing' ? 'Monthly Billing selected — an invoice will go out; this is the amount due.' : form.elements.namedItem('payment_method').value === 'stripe invoice' ? 'Stripe invoice selected — the vendor is emailed a Stripe invoice for this amount and the booking is marked paid automatically when they pay. The invoice and card charge will show Seastide.' : isCard ? 'Credit card selected — process the payment above before saving.' : 'You can change the amount if needed.');
     };
     rows.forEach(r => { r.check.onchange = price; r.space.onchange = price; });
     form.elements.namedItem('payment_method').onchange = price;

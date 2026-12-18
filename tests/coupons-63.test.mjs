@@ -109,6 +109,14 @@ const supa=()=>({ auth: { admin: { listUsers: async()=>({data:{users:[]},error:n
 const publicData=async()=>({}); const flushMail=async()=>{}; const banned=async()=>false;
 const expire=async()=>{};
 const audit=async(tx,u,action,detail)=>{globalThis.__audit.push({actor:u&&u.email,action,detail});};
+const stripeConfigured=()=>false;
+const createAndSendStripeInvoice=async()=>{throw Error('Stripe is not connected yet.');};
+const createAndSendStripeInvoiceImported=async()=>{throw Error('Stripe is not connected yet.');};
+const fetchStripeInvoice=async()=>null;
+const settleStripeInvoicePaid=async()=>null;
+const voidStripeInvoiceForWaitlist=async()=>{};
+const verifyStripeSignature=()=>false;
+const SEASTIDE_NOTE='Trinity Crafters Market is a Seastide Co. — your invoice and card charge will show Seastide.';
 const queue=async(tx,to,subject,body)=>{globalThis.__mail.push({to,subject,body});return {id:'00000000-0000-4000-8000-0000000000aa'};};
 const isUserError=e=>!!e&&e.name==='Error'&&typeof e.message==='string'&&e.message.length>0&&e.code===undefined;
 const syncCalendar=async()=>({});

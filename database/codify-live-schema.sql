@@ -711,3 +711,12 @@ create table if not exists market.vendor_warnings(
   created_at timestamptz not null default now()
 );
 -- ============================================================================
+
+-- Stripe invoicing (Dec 17, 2026 — replaces PayPal invoicing, Scott's
+-- direction): the Stripe customer id lives on the application; Stripe
+-- invoice ids for imported attendees and monthly invoices live on
+-- those rows (bookings reuse invoice_reference). Runtime ALTERs in
+-- server/stripe.mjs (ensureStripeColumns) keep live installs healed.
+alter table market.applications add column if not exists stripe_customer_id text;
+alter table market.imported_attendees add column if not exists stripe_invoice_id text;
+alter table market.vendor_invoices add column if not exists stripe_invoice_id text;

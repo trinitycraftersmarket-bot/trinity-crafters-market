@@ -5,9 +5,9 @@
 // profile, market dates and recorded payments). Writes go through
 // vendor-profile organizer-save / vendor-save / vendor-payment /
 // vendor-receipt, then the list is re-fetched and re-rendered (§1 rule 1).
-import { api, fn, esc, money, nice } from './api.js?v=20261205-133';
-import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261205-133';
-import { printStatement } from './print.js?v=20261205-133';
+import { api, fn, esc, money, nice } from './api.js?v=20261217-137';
+import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261217-137';
+import { printStatement } from './print.js?v=20261217-137';
 
 let rows = null;          // vendor-list payload for this screen session
 let creditSources = null; // vendor-credit admin-sources: paid records a credit can be issued from
@@ -323,7 +323,7 @@ export function renderVendors(ctx, root) {
         ${v.source === 'pdf' ? `<label class="sheet-field">Market date<select name="imported_attendee_id" required>${dates.map(x => `<option value="${esc(x.id)}">${esc(nice(x.date))} — ${esc(x.space || '')} — ${esc(x.status || '')}</option>`).join('')}</select></label>` : ''}
         <label class="sheet-field">Amount ($)<input name="amount" type="number" min="0.01" step="0.01" required></label>
         <label class="sheet-field">Date paid<input name="paid_at" type="date" value="${today}" required></label>
-        <label class="sheet-field">Method<select name="method"><option>cash</option><option>check</option><option>GoDaddy Payments</option><option>PayPal</option><option>other</option></select></label>
+        <label class="sheet-field">Method<select name="method"><option>cash</option><option>check</option><option>GoDaddy Payments</option><option>Stripe</option><option>PayPal</option><option>other</option></select></label>
         <label class="checkline"><input type="checkbox" name="manual"> Manual entry — a past payment that isn't tied to ${v.source === 'pdf' ? 'a market date above' : 'a booking'} (no booking needed)</label>
         <label class="sheet-field">Market date for the manual entry (optional)<select name="event_id"><option value="">No specific market date</option>${events.map(x => `<option value="${esc(x.id)}">${esc(nice(x.date))}${x.title || x.location ? ' — ' + esc(x.title || x.location) : ''}</option>`).join('')}</select></label>
         <label class="sheet-field">What was it for / note<input name="note" placeholder="e.g. Booth fee, October market — paid cash at the door"></label>

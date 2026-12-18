@@ -9,8 +9,8 @@
 // from a legacy module. v2 cannot import legacy modules, so the flag here
 // uses the scan SAVED on the application at submit time
 // (agreements.category_scan) — the same data the legacy review reads first.
-import { api, fn, esc, money, nice, niceShort } from './api.js?v=20261205-133';
-import { normalizeSpace, attendeeRows, spotsOpen } from './data.js?v=20261205-133';
+import { api, fn, esc, money, nice, niceShort } from './api.js?v=20261217-137';
+import { normalizeSpace, attendeeRows, spotsOpen } from './data.js?v=20261217-137';
 
 const STATUS_LABEL = { pending: 'Pending', approved: 'Approved', held: 'Payment due', paid: 'Paid', waitlist: 'Wait-list', declined: 'Declined', cancelled: 'Cancelled', expired: 'Expired' };
 const STATUS_CLASS = { pending: 'warn', approved: 'neutral', held: 'warn', paid: 'ok', waitlist: 'neutral', declined: 'bad', cancelled: 'bad', expired: 'bad' };
@@ -218,7 +218,7 @@ export function renderApplications(ctx, root) {
       ${creditFlagHtml(b)}
       ${flag ? '' : conflictPanelHtml(b)}
       ${b.status === 'held' && b.hold_until ? `<p class="note"><strong>Payment deadline:</strong> ${esc(new Date(b.hold_until).toLocaleString('en-US', { timeZone: 'America/New_York' }))} Eastern</p>` : ''}
-      ${b.status === 'held' && b.invoice_reference ? `<p class="note"><strong>${/^INV2-/i.test(String(b.invoice_reference)) ? 'PayPal invoice' : 'Invoice sent manually'} · Ref ${esc(b.invoice_reference)}</strong></p>` : ''}
+      ${b.status === 'held' && b.invoice_reference ? `<p class="note"><strong>${/^in_/i.test(String(b.invoice_reference)) ? 'Stripe invoice' : /^INV2-/i.test(String(b.invoice_reference)) ? 'PayPal invoice' : 'Invoice sent manually'} · Ref ${esc(b.invoice_reference)}</strong></p>` : ''}
       ${b.status === 'paid' && b.payment_reference ? `<p class="note"><strong>Payment ref:</strong> ${esc(b.payment_reference)}</p>` : ''}
       ${b.status === 'declined' && b.decision_reason ? `<p class="note"><strong>Decline reason:</strong> ${esc(b.decision_reason)}</p>` : ''}
       ${b.status === 'waitlist' && b.decision_reason ? `<p class="note"><strong>Wait-list reason:</strong> ${esc(b.decision_reason)}</p>` : ''}
@@ -236,10 +236,10 @@ export function renderApplications(ctx, root) {
       <button class="btn primary small" data-act="status" data-status="approved" data-id="${id}">Approve</button>
       <button class="btn small" data-act="status" data-status="declined" data-id="${id}">Decline</button>
       ${savedCategoryFlag(b) ? `<button class="btn small" data-act="catapprove" data-id="${id}">Approve category</button>` : ''}`;
-    if (b.status === 'approved') return `<button class="btn primary small" data-act="paypal-invoice" data-id="${id}">Create &amp; send PayPal invoice</button>`;
+    if (b.status === 'approved') return `<button class="btn primary small" data-act="stripe-invoice" data-id="${id}">Create &amp; send Stripe invoice</button>`;
     if (b.status === 'held') return `
       <button class="btn primary small" data-act="reminder" data-id="${id}">Email payment warning</button>
-      <button class="btn small" data-act="paypal-sync" data-id="${id}">Check PayPal payment</button>`;
+      <button class="btn small" data-act="stripe-sync" data-id="${id}">Check Stripe payment</button>`;
     if (b.status === 'expired' || b.status === 'cancelled') return `<button class="btn primary small" data-act="reinstate" data-id="${id}">Reinstate booking</button>`;
     return '';
   }
@@ -280,7 +280,7 @@ export function renderApplications(ctx, root) {
         ${status === 'held' ? `<p class="note">Send your invoice first. Saving starts a 24-hour hold immediately.</p>
           ${related.length > 1 ? `<label class="checkline"><input type="checkbox" name="apply_all" checked> Apply this invoice reference and hold to all ${related.length} approved dates on this application</label>` : ''}
           <label class="sheet-field">Invoice reference<input name="reference" required></label>` : ''}
-        ${status === 'paid' ? `<label class="sheet-field">Payment method<select name="payment_method"><option>GoDaddy Payments</option><option>PayPal</option><option>Cash</option><option>Check</option><option>Other</option></select></label>
+        ${status === 'paid' ? `<label class="sheet-field">Payment method<select name="payment_method"><option>GoDaddy Payments</option><option>Stripe</option><option>PayPal</option><option>Cash</option><option>Check</option><option>Other</option></select></label>
           <label class="sheet-field">GoDaddy transaction ID / payment reference<input name="reference"></label>` : ''}
         <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Cancel</button><button class="btn ${status === 'declined' || status === 'cancelled' ? 'danger' : 'primary'}">Confirm</button></div>
       </form>`);
@@ -352,7 +352,7 @@ export function renderApplications(ctx, root) {
       <p><strong>${esc(b.business || b.name || 'Vendor')}</strong>${b.date ? ' · ' + esc(niceShort(b.date)) : ''}</p>
       <form id="v2-waitlist-form">
         <label class="sheet-field">Reason for moving to wait-list (included in the vendor email)<textarea name="reason" rows="3" maxlength="2000" required></textarea></label>
-        <p class="note">This releases the booth, stops any active hold, and emails the vendor automatically. If a PayPal invoice is linked, it will be cancelled before the move is completed.</p>
+        <p class="note">This releases the booth, stops any active hold, and emails the vendor automatically. If a Stripe invoice is linked, it will be voided before the move is completed.</p>
         <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Cancel</button><button class="btn primary">Move to wait-list</button></div>
       </form>`);
     ctx.sheetEl.querySelector('#v2-waitlist-form').onsubmit = e => {
@@ -369,7 +369,7 @@ export function renderApplications(ctx, root) {
       <p class="note">This restores the booth and category inventory, marks the booking paid and confirmed, and emails the vendor a confirmation.</p>
       <form id="v2-reinstate-form">
         <label class="sheet-field">Payment reference<input name="reference" required></label>
-        <label class="sheet-field">Payment method<input name="payment_method" value="PayPal" required></label>
+        <label class="sheet-field">Payment method<input name="payment_method" value="Stripe" required></label>
         <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Cancel</button><button class="btn primary">Reinstate as paid &amp; confirmed</button></div>
       </form>`);
     ctx.sheetEl.querySelector('#v2-reinstate-form').onsubmit = e => {
@@ -436,13 +436,13 @@ export function renderApplications(ctx, root) {
         if (confirm('Email ' + (b.business || b.name) + ' a payment warning now?\n\nThe email will tell them they will be cancelled if payment is not received by ' + deadline + '.'))
           mutate(async () => { const r = await api('payment-reminder-now', { id: b.id }); return r; }, 'Payment warning emailed.');
       }
-      else if (act === 'paypal-invoice') {
-        if (confirm('Create and email this vendor a PayPal invoice now? The 24-hour payment hold starts immediately after PayPal sends it.'))
-          mutate(async () => { const r = await api('paypal-invoice', { id: b.id }); ctx.toast('PayPal invoice ' + r.invoice_id + ' was sent.'); }, null);
+      else if (act === 'stripe-invoice') {
+        if (confirm('Create and email this vendor a Stripe invoice now? The 24-hour payment hold starts immediately after Stripe sends it. Trinity Crafters Market is a Seastide Co. — the invoice and card charge will show Seastide.'))
+          mutate(async () => { const r = await api('stripe-invoice', { id: b.id }); ctx.toast('Stripe invoice ' + r.invoice_id + ' was sent.'); }, null);
       }
-      else if (act === 'paypal-sync') mutate(async () => {
-        const r = await api('paypal-sync', { id: b.id });
-        ctx.toast(['PAID', 'MARKED_AS_PAID', 'PAID_EXTERNAL'].includes(r.status) ? 'Payment confirmed — booking marked paid.' : 'PayPal invoice status: ' + r.status);
+      else if (act === 'stripe-sync') mutate(async () => {
+        const r = await api('stripe-sync', { id: b.id });
+        ctx.toast(r.status === 'paid' ? 'Payment confirmed — booking marked paid.' : 'Stripe invoice status: ' + r.status);
       }, null);
     });
   }

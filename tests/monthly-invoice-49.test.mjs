@@ -203,6 +203,9 @@ const identity=async()=>globalThis.__who;
 const queue=async(tx,to,subject,body,htmlBody=null)=>{const id=globalThis.__uuid();await globalThis.__db.query('insert into market.outbox(id,recipient,subject,body,html_body) values($1,$2,$3,$4,$5)',[id,to,subject,body,htmlBody]);return {id};};
 const flushMail=async()=>{if(globalThis.__flushMode==='fail'){await globalThis.__db.query('update market.outbox set error=$1 where sent_at is null and error is null',[globalThis.__mailError]);}else{await globalThis.__db.query('update market.outbox set sent_at=now() where sent_at is null and error is null');}};
 const audit=async(tx,u,action,detail)=>{globalThis.__audits.push([action,detail]);};
+const stripeConfigured=()=>false;
+const createAndSendStripeInvoiceMonthly=async()=>{throw Error('Stripe is not connected yet.');};
+const SEASTIDE_NOTE='Trinity Crafters Market is a Seastide Co. — your invoice and card charge will show Seastide.';
 `;
   ({ default: handler } = await import('data:text/javascript;base64,' + Buffer.from(mock + source).toString('base64')));
 

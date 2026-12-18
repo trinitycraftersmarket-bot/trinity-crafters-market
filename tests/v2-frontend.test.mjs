@@ -114,7 +114,7 @@ test('stage-2 modules exist and app.js routes to them', () => {
 test('stage-2 screens use the same endpoints as the legacy UI', () => {
   const read = m => readFileSync(join(v2, 'js', m), 'utf8');
   const apps = read('applications.js');
-  for (const s of ["'booking'", "'paypal-invoice'", "'paypal-sync'", "'payment-reminder-now'", "'reinstate-booking'", "'category-review-approve'", "'ban'", "'photo'"])
+  for (const s of ["'booking'", "'stripe-invoice'", "'stripe-sync'", "'payment-reminder-now'", "'reinstate-booking'", "'category-review-approve'", "'ban'", "'photo'"])
     assert.ok(apps.includes(s), `applications.js must use ${s}`);
   const att = read('attendees.js');
   for (const s of ["'move-space'", "'vendor-payment'", "'imported-attendance'", "'checkin-reminder'", "'featured-post'"])
@@ -195,7 +195,7 @@ test('stage-3a editor wiring: same store, same save, setup email', () => {
 
 test('stage-3a setup screens use the legacy endpoints at parity', () => {
   const s = readFileSync(join(v2, 'js', 'setup.js'), 'utf8');
-  for (const a of ["'event'", "'location'", "'sync'", "'category'", "'event-category-limit'", "'staff-list'", "'staff-save'", "'bug-report-list'", "'survey-report'", "'email-test'", "'paypal-test'", 'organizer-tools'])
+  for (const a of ["'event'", "'location'", "'sync'", "'category'", "'event-category-limit'", "'staff-list'", "'staff-save'", "'bug-report-list'", "'survey-report'", "'email-test'", "'stripe-test'", 'organizer-tools'])
     assert.ok(s.includes(a), `setup.js must use ${a}`);
   assert.ok(s.includes("'moves:approve'"), 'managers screen must offer the moves:approve permission (§13.3)');
   assert.ok(s.includes("'floor_plans'"), 'managers screen must offer the floor_plans permission');

@@ -14,7 +14,7 @@
 // Deliberately NOT synced here:
 // - Booking workflow status (approve/decline/waitlist/held/paid). Imported
 //   rows have no equivalent lifecycle (their payment_status is a separate
-//   field), and booking transitions carry side effects (PayPal invoices,
+//   field), and booking transitions carry side effects (Stripe invoices,
 //   decision emails) owned by the booking action.
 // - Category. A booking's category lives on its application — shared by all
 //   of that vendor's dates — so writing it from one event's twin would

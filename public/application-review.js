@@ -11,7 +11,7 @@
   const r=await fetch('/.netlify/functions/api?action=booking',{method:'POST',headers:headers(),body:JSON.stringify({id,status:'approved',exception:false})});
   const v=await r.json().catch(()=>({}));
   if(!r.ok)throw Error(v.error||'Could not approve this booking.');
-  if(v.invoice_error)throw Error('The vendor was approved, but the PayPal invoice could not be sent: '+v.invoice_error+' Refresh the page before trying anything else.');
+  if(v.invoice_error)throw Error('The vendor was approved, but the Stripe invoice could not be sent: '+v.invoice_error+' Refresh the page before trying anything else.');
   return v;
  }
  function disclosedProducts(button){
@@ -40,9 +40,9 @@
    await save(b.dataset.id,approved.trim(),notApproved.trim());
    const result=await approve(b.dataset.id);
    if(result.invoiced){
-    alert('Approved. The approved products were saved, the PayPal invoice was sent, and this booking is now HELD until payment is recorded.');
+    alert('Approved. The approved products were saved, the Stripe invoice was sent, and this booking is now HELD until payment is recorded.');
    }else{
-    alert('Approved products were saved and the booking was approved. PayPal is not configured, so no payment hold was started.');
+    alert('Approved products were saved and the booking was approved. Stripe is not connected, so no payment hold was started.');
    }
    location.reload();
   }catch(x){

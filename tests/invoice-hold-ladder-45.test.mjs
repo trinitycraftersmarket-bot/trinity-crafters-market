@@ -58,10 +58,10 @@ function assertLadderPins(src) {
     'applications must gain the exemption toggle');
   assert.ok(src.includes(PAT_EMAIL), 'the seed must target Pat by email match');
   assert.ok(src.includes("key='payment_reminder_exempt_seeded'"), 'the seed must be one-time (settings marker)');
-  // Audience: held + manual invoice reference + not exempt + not a PayPal hold.
+  // Audience: held + manual invoice reference + not exempt + not a Stripe hold.
   assert.ok(src.includes("nullif(trim(b.invoice_reference),'') is not null"), 'the ladder audience requires an invoice reference');
   assert.ok(src.includes('not coalesce(a.payment_reminder_exempt,false)'), 'the ladder must exclude exempt vendors');
-  assert.ok(src.includes("x.action='paypal invoice sent'"), 'PayPal holds are not the ladder audience (their reference is a PayPal id, not GoDaddy)');
+  assert.ok(src.includes("x.action='stripe invoice sent'"), 'Stripe holds are not the ladder audience (their reference is a Stripe id, not GoDaddy)');
   // Marks.
   assert.ok(src.includes("interval '72 hours'"), 'rung 2 / close-out marks are market-relative (72h / 48h)');
   assert.ok(src.includes("interval '48 hours'"), 'the close-out mark is 48 hours before the market');
@@ -77,12 +77,12 @@ function assertLadderPins(src) {
   assert.ok(src.includes("you're on the wait-list"), 'the final email must say the vendor is on the wait-list');
   assert.ok(src.includes("don't pay the outstanding invoice while you're on the wait-list"),
     'the final email must carry the do-not-pay line from the existing waitlist semantics');
-  // The legacy 24h path honors the exemption too (after the PayPal paid-sync,
+  // The legacy 24h path honors the exemption too (after the Stripe paid-sync,
   // so a paid invoice still settles; before its reminder/cancel).
   const legacy = src.slice(src.indexOf('async function handleHeldPayments'));
   assert.ok(legacy.includes('a.payment_reminder_exempt'), 'the legacy held-payment select must carry the exemption flag');
-  assert.ok(legacy.indexOf('if(b.payment_reminder_exempt)continue;') > legacy.indexOf('paypal payment auto-synced'),
-    'the legacy skip must sit after the PayPal paid-sync');
+  assert.ok(legacy.indexOf('if(b.payment_reminder_exempt)continue;') > legacy.indexOf('stripe payment auto-synced'),
+    'the legacy skip must sit after the Stripe paid-sync');
   assert.ok(legacy.indexOf('if(b.payment_reminder_exempt)continue;') < legacy.indexOf("action='payment reminder sent'"),
     'the legacy skip must sit before its reminder/cancel');
 }
@@ -164,6 +164,9 @@ const syncCalendar=async()=>{};
 const scanAllFutureWaitlists=async()=>{};
 const scanWaitlist=async(...a)=>{globalThis.__scans.push(a);};
 const sweepWaitlist=async()=>{};
+const stripeConfigured=()=>false;
+const fetchStripeInvoice=async()=>null;
+const settleStripeInvoicePaid=async()=>null;
 `;
   return (await import('data:text/javascript;base64,' + Buffer.from(mock + source).toString('base64'))).default;
 }

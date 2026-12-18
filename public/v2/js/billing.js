@@ -10,14 +10,14 @@
 // email-receipt against the shared vendor_payments ledger. Due is the
 // BALANCE (total − paid_total, which the list attaches per invoice); a
 // partially covered invoice carries the stored status 'partial'.
-import { api, esc, getToken, nice } from './api.js?v=20261205-133';
-import { monthlyRoster, rosterPrefill, cleanEmail } from './roster.js?v=20261205-133';
+import { api, esc, getToken, nice } from './api.js?v=20261217-137';
+import { monthlyRoster, rosterPrefill, cleanEmail } from './roster.js?v=20261217-137';
 
 const usd = n => '$' + (Number(n || 0) / 100).toFixed(2);
 const DISCOUNT_REASONS = ['Barter', 'Free day', 'Credit applied', 'Rate adjustment', 'Tumbler credit', 'Other'];
 const monthLabel = m => new Date(m + '-01T12:00:00').toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
 const dueOf = i => i.status === 'cancelled' ? 0 : Math.max(0, Number(i.amount || 0) - Number(i.discount || 0) + Number(i.late_fee || 0) - Number(i.paid_total || 0));
-const PAY_METHODS = ['Cash', 'Credit Card', 'GoDaddy Payments', 'GoDaddy Invoice', 'PayPal', 'Check', 'Other'];
+const PAY_METHODS = ['Cash', 'Credit Card', 'Stripe', 'GoDaddy Payments', 'GoDaddy Invoice', 'PayPal', 'Check', 'Other'];
 
 // Transport for the monthly-invoices function, exactly the classic calls:
 // GET (no action) lists; POSTs carry ?action= with a JSON body.

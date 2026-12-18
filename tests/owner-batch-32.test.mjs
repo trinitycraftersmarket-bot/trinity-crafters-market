@@ -40,7 +40,7 @@ test('Item 2: booking card renders the invoice / payment reference lines', () =>
     'admin payload selects b.* — invoice_reference/payment_reference already included, no payload change needed');
 });
 
-test('Item 2 (behavioral): held card shows "Invoice sent manually · Ref 000823"; PayPal and paid cards label theirs', async () => {
+test('Item 2 (behavioral): held card shows "Invoice sent manually · Ref 000823"; Stripe and paid cards label theirs', async () => {
   globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
   globalThis.fetch = async () => { throw Error('offline in tests'); };
   const { renderApplications } = await import(new URL('../public/v2/js/applications.js', import.meta.url));
@@ -75,8 +75,12 @@ test('Item 2 (behavioral): held card shows "Invoice sent manually · Ref 000823"
   assert.ok(manual.includes('Invoice sent manually · Ref 000823'), 'manual reference visible on the card (the owner-reported gap)');
   assert.ok(manual.includes('Payment deadline:'), 'deadline line still shown alongside');
 
+  const stripe = render({ ...base, id: 'bk-stripe', status: 'held', hold_until: '2026-10-25T01:10:51Z', invoice_reference: 'in_1X7KM9QPL2WZD' });
+  assert.ok(stripe.includes('Stripe invoice · Ref in_1X7KM9QPL2WZD'), 'Stripe invoice ids are labelled as Stripe (in_ prefix)');
+  assert.ok(!stripe.includes('Invoice sent manually'), 'Stripe-held booking is not mislabelled as manual');
+
   const paypal = render({ ...base, id: 'bk-paypal', status: 'held', hold_until: '2026-10-25T01:10:51Z', invoice_reference: 'INV2-X7KM-9QPL-2WZD' });
-  assert.ok(paypal.includes('PayPal invoice · Ref INV2-X7KM-9QPL-2WZD'), 'PayPal invoice ids are labelled as PayPal (same INV2- test the server uses)');
+  assert.ok(paypal.includes('PayPal invoice · Ref INV2-X7KM-9QPL-2WZD'), 'historical PayPal invoice ids stay labelled as PayPal');
   assert.ok(!paypal.includes('Invoice sent manually'), 'PayPal-held booking is not mislabelled as manual');
 
   const paid = render({ ...base, id: 'bk-paid', status: 'paid', payment_reference: '000822' });

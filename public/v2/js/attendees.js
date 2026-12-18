@@ -9,12 +9,12 @@
 // (above all a failed / refused inspection) is never overwritten. Same
 // server-is-truth rule: every action is a server call, then a full re-fetch,
 // then a re-render from fresh data.
-import { api, fn, esc, money, nice, clock, marketName } from './api.js?v=20261205-133';
-import { attendeeRows, eventStats } from './data.js?v=20261205-133';
-import { parseAttendeePdf } from './pdfimport.js?v=20261205-133';
-import { printAttendance } from './print.js?v=20261205-133';
-import { imageAllowed, standardizeArea, findVendorSpot, resolvePins, composePlanCanvas, spotIds, spotLabel, spotLegend } from './floorplan.js?v=20261205-133';
-import { warningsFor as discWarningsFor, banFor as discBanFor, warnSheet as discWarnSheet, banSheet as discBanSheet, unbanSheet as discUnbanSheet } from './discipline.js?v=20261205-133';
+import { api, fn, esc, money, nice, clock, marketName } from './api.js?v=20261217-137';
+import { attendeeRows, eventStats } from './data.js?v=20261217-137';
+import { parseAttendeePdf } from './pdfimport.js?v=20261217-137';
+import { printAttendance } from './print.js?v=20261217-137';
+import { imageAllowed, standardizeArea, findVendorSpot, resolvePins, composePlanCanvas, spotIds, spotLabel, spotLegend } from './floorplan.js?v=20261217-137';
+import { warningsFor as discWarningsFor, banFor as discBanFor, warnSheet as discWarnSheet, banSheet as discBanSheet, unbanSheet as discUnbanSheet } from './discipline.js?v=20261217-137';
 
 const INSP_LABEL = { not_inspected: 'Inspection: Pending', approved: 'Inspection: Approved', needs_correction: 'Needs correction', refused: 'Inspection: Refused' };
 const INSP_PRINT = { not_inspected: 'Not inspected', approved: 'Approved', needs_correction: 'Needs correction', refused: 'Refused' };
@@ -240,7 +240,7 @@ export function renderAttendees(ctx, root, params = {}) {
       <p><strong>${esc(r.business || r.name || 'Vendor')}</strong><br>${esc(nice(event.date))} · ${r.spaceNorm === 'outdoor' ? 'Outside' : r.spaceNorm === 'hallway' ? 'Hallway' : 'Inside'}</p>
       <form id="v2-att-pay-form">
         <label class="sheet-field">Amount ($)<input name="amount" type="number" min="0.01" step="0.01" value="${(r.amount / 100).toFixed(2)}" required></label>
-        <label class="sheet-field">Payment method<select name="payment_method"><option>GoDaddy Payments</option><option>PayPal</option><option>Cash</option><option>Check</option><option>Other</option></select></label>
+        <label class="sheet-field">Payment method<select name="payment_method"><option>GoDaddy Payments</option><option>Stripe</option><option>PayPal</option><option>Cash</option><option>Check</option><option>Other</option></select></label>
         <label class="sheet-field">Note<input name="note" placeholder="Optional note or transaction reference"></label>
         <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Cancel</button><button class="btn primary">Record payment &amp; mark paid</button></div>
       </form>`);

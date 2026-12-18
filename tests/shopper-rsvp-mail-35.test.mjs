@@ -191,6 +191,9 @@ const syncCalendar=async()=>{};
 const scanAllFutureWaitlists=async()=>{};
 const scanWaitlist=async()=>{};
 const sweepWaitlist=async()=>{};
+const stripeConfigured=()=>false;
+const fetchStripeInvoice=async()=>null;
+const settleStripeInvoicePaid=async()=>null;
 `;
   ({ default: sweep } = await import('data:text/javascript;base64,' + Buffer.from(mock + source).toString('base64')));
 

@@ -1,6 +1,7 @@
 import {db,identity,queue,flushMail,audit} from '../../server/core.mjs';
 import {ensureLocationRegularPrice,isRegularVendor,regularAwarePrice,regularIndoorPriceFor} from '../../server/pricing.mjs';
 import {ensureHallwayColumns} from '../../server/hallway.mjs';
+import {stripeConfigured,createAndSendStripeInvoiceImported,SEASTIDE_NOTE} from '../../server/stripe.mjs';
 const json=(v,status=200)=>new Response(JSON.stringify(v),{status,headers:{'Content-Type':'application/json','Cache-Control':'no-store'}});
 const money=n=>'$'+(Number(n||0)/100).toFixed(2);
 const dateOnly=v=>{const s=String(v??'');const m=s.match(/^(\d{4}-\d{2}-\d{2})/);if(m)return m[1];const d=new Date(s);return Number.isNaN(d.getTime())?'':d.toISOString().slice(0,10);};
@@ -108,7 +109,11 @@ export default async req=>{
   if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))throw Error('Enter a valid email address.');
   if(!p.event_id)throw Error('Choose a market date.');
   if(!['Inside','Outside','Hallway'].includes(p.space))throw Error('Choose Inside, Outside or Hallway.');
-  if(!['cash','credit card','monthly billing'].includes(p.payment_method))throw Error('Choose cash, credit card, or Monthly Billing.');
+  if(!['cash','credit card','monthly billing','stripe invoice'].includes(p.payment_method))throw Error('Choose cash, credit card, Monthly Billing, or Stripe invoice.');
+  if(p.payment_method==='stripe invoice'&&!stripeConfigured())throw Error('Stripe is not connected yet — Stripe invoice bookings cannot be created until Stripe is connected.');
+  // 'stripe invoice' + 'monthly billing' bookings start unpaid (an
+  // invoice goes out); cash / verified card bookings start paid.
+  const invoiced=p.payment_method==='monthly billing'||p.payment_method==='stripe invoice';
   const [event]=await sql`select e.*,to_char(e.date,'YYYY-MM-DD') event_date,l.name location,l.address,l.market_name from market.events e join market.locations l on l.id=e.location_id where e.id=${p.event_id} and (e.date + coalesce(e.end_time,time '15:00') + interval '1 minute') > (now() at time zone 'America/New_York')`;
   if(!event)throw Error('That market date has ended or is no longer available.');
   const phoneKey=phone.replace(/[^0-9]/g,''),businessKey=String(business||name).trim().toLowerCase();
@@ -151,17 +156,28 @@ export default async req=>{
   }
   await sql`alter table market.imported_attendees add column if not exists payment_reference text, add column if not exists approval_code text, add column if not exists card_brand text, add column if not exists card_last4 text, add column if not exists payment_processor_status text, add column if not exists paid_at timestamptz, add column if not exists payment_recorded_at timestamptz, add column if not exists payment_recorded_by text`;
   const [row]=await sql`insert into market.imported_attendees(event_id,name,business,email,phone,category,category_id,category_sold_out,space,source_file,attendance_state,payment_status,invoice_amount,selling,payment_method,payment_reference,approval_code,card_brand,card_last4,payment_processor_status,paid_at,payment_recorded_at,payment_recorded_by,vendor_id)
-   values(${event.id},${name},${business},${email},${phone},${cat.name},${cat.id},false,${p.space},'Manual booking','not_marked',${p.payment_method==='monthly billing'?'unpaid':'paid'},${amount},${selling},${p.payment_method==='credit card'?'GoDaddy Payments':p.payment_method},${godaddyPayment?.transaction_reference||godaddyPayment?.transaction_id||null},${godaddyPayment?.approval_code||null},${godaddyPayment?.brand||null},${godaddyPayment?.last4||null},${godaddyPayment?.status||null},${p.payment_method==='monthly billing'?null:(godaddyPayment?.created_at||new Date().toISOString())},${p.payment_method==='monthly billing'?null:new Date().toISOString()},${p.payment_method==='monthly billing'?null:u.email},${vendorId}) returning id`;
+   values(${event.id},${name},${business},${email},${phone},${cat.name},${cat.id},false,${p.space},'Manual booking','not_marked',${invoiced?'unpaid':'paid'},${amount},${selling},${p.payment_method==='credit card'?'GoDaddy Payments':p.payment_method==='stripe invoice'?'Stripe':p.payment_method},${godaddyPayment?.transaction_reference||godaddyPayment?.transaction_id||null},${godaddyPayment?.approval_code||null},${godaddyPayment?.brand||null},${godaddyPayment?.last4||null},${godaddyPayment?.status||null},${invoiced?null:(godaddyPayment?.created_at||new Date().toISOString())},${invoiced?null:new Date().toISOString()},${invoiced?null:u.email},${vendorId}) returning id`;
   const ymd=String(event.event_date||'').trim()||dateOnly(event.date);
   if(!ymd)throw Error('Market date is invalid.');
   const [yy,mm,dd]=ymd.split('-').map(Number);const d=new Intl.DateTimeFormat('en-US',{weekday:'long',month:'long',day:'numeric',year:'numeric',timeZone:'America/New_York'}).format(new Date(Date.UTC(yy,mm-1,dd,17)));
-  const body=`TRINITY CRAFTERS MARKET\nBOOKING CONFIRMATION\n\nHi ${name},\n\nYour vendor space is confirmed.\n\nMarket: ${event.market_name||event.title||'Trinity Crafters Market'}\nDate: ${d}\nLocation: ${event.location}\nAddress: ${event.address||''}\nSpace: ${p.space}\nWhat you sell: ${selling}\nPayment: ${p.payment_method==='monthly billing'?'Monthly Billing — '+money(amount)+' due; an invoice will be sent.':money(amount)+' by '+p.payment_method}\n\nPlease keep this email for your records. Additional setup instructions will be sent before the market.\n\nTrinity Crafters Market\ntrinitycraftersmarket@gmail.com`;
+  const body=`TRINITY CRAFTERS MARKET\nBOOKING CONFIRMATION\n\nHi ${name},\n\nYour vendor space is confirmed.\n\nMarket: ${event.market_name||event.title||'Trinity Crafters Market'}\nDate: ${d}\nLocation: ${event.location}\nAddress: ${event.address||''}\nSpace: ${p.space}\nWhat you sell: ${selling}\nPayment: ${p.payment_method==='stripe invoice'?'You will receive a Stripe invoice by email for '+money(amount)+' — you can pay it by card on Stripe\'s secure payment page. '+SEASTIDE_NOTE:p.payment_method==='monthly billing'?'Monthly Billing — '+money(amount)+' due; an invoice will be sent.':money(amount)+' by '+p.payment_method}\n\nPlease keep this email for your records. Additional setup instructions will be sent before the market.\n\nTrinity Crafters Market\ntrinitycraftersmarket@gmail.com`;
   await sql.begin(async tx=>{await queue(tx,email,'Trinity Crafters Market Booking Confirmation — '+d,body);await audit(tx,u,'manual vendor booking',{id:row.id,event_id:event.id,email,space:p.space,payment_method:p.payment_method,amount,godaddy_payment:godaddyPayment});});
   await flushMail();
   // Never report a successful manual booking email unless this specific confirmation was actually accepted by the mail service.
   const subject='Trinity Crafters Market Booking Confirmation — '+d;
   let [delivery]=await sql`select sent_at,error from market.outbox where recipient=${email} and subject=${subject} order by created_at desc limit 1`;
   for(let attempt=0;attempt<3&&!delivery?.sent_at&&!delivery?.error;attempt++){await flushMail();[delivery]=await sql`select sent_at,error from market.outbox where recipient=${email} and subject=${subject} order by created_at desc limit 1`;}
-  return json({ok:true,id:row.id,amount,godaddy_payment:godaddyPayment,email_delivery:{sent:!!delivery?.sent_at,sent_at:delivery?.sent_at||null,error:delivery?.error||null}});
+  // Stripe invoice bookings: create + send the Stripe invoice for the
+  // record just created (server/stripe.mjs stores the invoice id on
+  // it); the Stripe webhook flips the record to PAID when the vendor
+  // pays — the same automatic paid update as every other Stripe
+  // invoice. A send failure is reported, not fatal: the booking stands
+  // unpaid and the invoice can be sent from the Invoice Center.
+  let stripeInvoice=null,stripeError=null;
+  if(p.payment_method==='stripe invoice'){
+   try{const inv=await createAndSendStripeInvoiceImported(sql,u,row.id);stripeInvoice={id:inv.id};}
+   catch(e){stripeError=String(e.message||e).slice(0,500);await audit(sql,u,'stripe invoice failed',{id:row.id,error:stripeError});}
+  }
+  return json({ok:true,id:row.id,amount,godaddy_payment:godaddyPayment,stripe_invoice:stripeInvoice,stripe_error:stripeError,email_delivery:{sent:!!delivery?.sent_at,sent_at:delivery?.sent_at||null,error:delivery?.error||null}});
  }catch(e){console.error(e);return json({error:e.message||'Could not save manual booking.'},400);}
 };

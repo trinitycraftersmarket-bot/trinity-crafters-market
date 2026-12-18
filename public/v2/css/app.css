@@ -386,3 +386,7 @@ button.stat-btn:active{transform:scale(.99)}
 .cat-alert{border:2px solid #b42318;background:#fff1f0;color:#7a271a;border-radius:12px;padding:10px 12px}
 .attempt-photo-img{max-width:100%;border-radius:12px;display:block}
 .recover-date{margin:0 0 10px}
+
+/* Seastide branding line (Dec 17, 2026) */
+.app-foot{padding:18px 16px 84px;text-align:center;color:var(--muted,#586a64);font-size:13px}
+@media(min-width:900px){.app-foot{padding-bottom:24px}}

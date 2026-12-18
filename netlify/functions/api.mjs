@@ -14,55 +14,7 @@ import {vendorPaymentHistory,recordManualPayment,ensureVendorPaymentColumns} fro
 import {logTumblerCredits,fixTumblerCreditEntries,addSeptemberTumblerCredits,addSeptember19TumblerCredit,topUpSeptemberTumblerCredits,logTumblerMade,deleteTumblerMade,listTumblerMade} from '../../server/tumbler-credit.mjs';
 import {pickAreaAttachment,allAreaAttachments,blockedRecipients} from '../../server/floorplan-mail.mjs';
 import {statementRateCents,marketForLocation,markFreeDays,buildStatementPdfBase64,statementFileName,statementEmailKey,freeDayVendor,bommeLeeStatementRows,regularYearRows2026} from '../../server/statements.mjs';
-const paypalBase=()=>process.env.PAYPAL_ENV==='live'?'https://api-m.paypal.com':'https://api-m.sandbox.paypal.com';
-async function paypalToken(){
- if(!process.env.PAYPAL_CLIENT_ID||!process.env.PAYPAL_CLIENT_SECRET)throw Error('PayPal invoicing is not connected yet.');
- const auth=Buffer.from(process.env.PAYPAL_CLIENT_ID+':'+process.env.PAYPAL_CLIENT_SECRET).toString('base64');
- const r=await fetch(paypalBase()+'/v1/oauth2/token',{method:'POST',headers:{Authorization:'Basic '+auth,'Content-Type':'application/x-www-form-urlencoded'},body:'grant_type=client_credentials',signal:AbortSignal.timeout(10000)});
- const v=await r.json();if(!r.ok)throw Error('PayPal authentication failed.');return v.access_token;
-}
-function paypalAddress(raw){
- const s=String(raw||'').trim(); if(!s)return undefined;
- const parts=s.split(',').map(x=>x.trim()).filter(Boolean);
- if(parts.length>=3){
-   const m=parts[parts.length-2].match(/^([A-Za-z .'-]+)\s+([0-9]{5}(?:-[0-9]{4})?)$/);
-   if(m)return {address_line_1:parts.slice(0,-2).join(', '),admin_area_2:parts[parts.length-3]||'',admin_area_1:m[1].trim(),postal_code:m[2],country_code:'US'};
- }
- return {address_line_1:s,country_code:'US'};
-}
-async function paypalRequest(path,{method='GET',body,requestId}={}){
- const token=await paypalToken(),headers={Authorization:'Bearer '+token,'Content-Type':'application/json','Accept':'application/json'};
- if(requestId)headers['PayPal-Request-Id']=requestId;
- const r=await fetch(paypalBase()+path,{method,headers,body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(12000)});
- const v=r.status===204?{}:await r.json().catch(()=>({}));
- if(!r.ok){const detail=String(v?.message||v?.name||v?.details?.map(x=>x.description||x.issue||x.field).filter(Boolean).join('; ')||'Unknown PayPal error').slice(0,600);console.error('PayPal request failed',r.status,detail);throw Error('PayPal '+r.status+': '+detail);}
- return v;
-}
-async function cancelPayPalInvoiceForWaitlist(invoiceId,reason){
- if(!invoiceId||!/^INV2-/i.test(String(invoiceId)))return {handled:false};
- if(!process.env.PAYPAL_CLIENT_ID||!process.env.PAYPAL_CLIENT_SECRET)throw Error('The linked PayPal invoice cannot be cancelled because PayPal is not connected. Vendor was not moved to the wait-list.');
- const inv=await paypalRequest('/v2/invoicing/invoices/'+encodeURIComponent(invoiceId));
- if(['PAID','MARKED_AS_PAID','PAID_EXTERNAL'].includes(inv.status))throw Error('The linked PayPal invoice is already paid. Check the payment before moving this vendor to the wait-list.');
- if(['CANCELLED','REFUNDED'].includes(inv.status))return {handled:true,status:inv.status};
- if(inv.status==='DRAFT')return {handled:true,status:inv.status};
- await paypalRequest('/v2/invoicing/invoices/'+encodeURIComponent(invoiceId)+'/cancel',{method:'POST',requestId:'market-waitlist-cancel-'+invoiceId,body:{subject:'Vendor booking moved to wait-list',note:String(reason||'Booking moved to wait-list.').slice(0,400),send_to_invoicer:false,send_to_recipient:false}});
- return {handled:true,status:'CANCELLED'};
-}
-async function createAndSendPayPalInvoice(sql,u,bookingId){
- const [b]=await sql`select b.*,a.name,a.email,a.billing_address,a.business,e.date,l.name location,l.address from market.bookings b join market.applications a on a.id=b.application_id join market.events e on e.id=b.event_id join market.locations l on l.id=e.location_id where b.id=${bookingId}`;
- if(!b)throw Error('Booking not found.');
- if(b.status!=='approved')throw Error('Approve the booking before sending an invoice.');
- if(b.invoice_reference)throw Error('This booking already has a PayPal invoice.');
- const invoice=await paypalRequest('/v2/invoicing/invoices',{method:'POST',requestId:'market-'+b.id,body:{
-  detail:{currency_code:'USD',note:'Trinity Crafters Market vendor booth. Payment is due within 24 hours of invoice delivery.',terms_and_conditions:'Vendor payments are nonrefundable. Market operates rain or shine.',memo:'Booking '+b.id},
-  primary_recipients:[{billing_info:{name:{given_name:String(b.name||b.business).slice(0,140)},email_address:b.email,address:paypalAddress(b.billing_address)}}],
-  items:[{name:(b.space==='indoor'?'Indoor':'Outdoor')+' vendor space — '+marketDateOnly(b.date),description:b.business+' · '+b.location,quantity:'1',unit_amount:{currency_code:'USD',value:(b.price/100).toFixed(2)},unit_of_measure:'QUANTITY'}],
-  configuration:{allow_tip:false,partial_payment:{allow_partial_payment:false}}
- }});
- await paypalRequest('/v2/invoicing/invoices/'+encodeURIComponent(invoice.id)+'/send',{method:'POST',requestId:'market-send-'+b.id,body:{send_to_invoicer:true,send_to_recipient:true}});
- await sql.begin(async tx=>{await tx`update market.bookings set status='held',hold_until=now()+interval '24 hours',invoice_reference=${invoice.id} where id=${b.id} and status='approved'`;await audit(tx,u,'paypal invoice sent',{id:b.id,invoice_id:invoice.id});});
- return invoice;
-}
+import {stripeConfigured,stripeRequest,createAndSendStripeInvoice,createAndSendStripeInvoiceImported,voidStripeInvoiceForWaitlist,fetchStripeInvoice,settleStripeInvoicePaid,verifyStripeSignature,SEASTIDE_NOTE} from '../../server/stripe.mjs';
 const json=(v,status=200)=>new Response(JSON.stringify(v),{status,headers:{'Content-Type':'application/json','Cache-Control':'no-store'}});
 const required=(s,n,max=200)=>{if(typeof s!=='string'||!s.trim()||s.length>max)throw Error('Please check '+n);return s.trim();};
 const htmlEsc=s=>String(s??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
@@ -425,6 +377,22 @@ export default async req=>{
  const url=new URL(req.url),action=url.searchParams.get('action')||'public';
  if(action==='config')return json({ready:ready(),url:process.env.SUPABASE_URL||'',key:process.env.SUPABASE_PUBLISHABLE_KEY||''});
  if(!ready())return json({error:'The market is being set up. Applications are not open yet.'},503);
+ // Stripe webhook (Dec 17, 2026): Stripe POSTs here when an invoice is
+ // paid; the signature is verified against STRIPE_WEBHOOK_SECRET over
+ // the RAW body (before any JSON parsing), and invoice.paid settles the
+ // matching booking / imported attendee / monthly invoice to PAID via
+ // server/stripe.mjs — Scott's must-have automatic paid update.
+ // Configure the endpoint in Stripe as: /.netlify/functions/api?action=stripe-webhook
+ if(action==='stripe-webhook'&&req.method==='POST'){
+  const raw=await req.text();
+  if(!verifyStripeSignature(raw,req.headers.get('stripe-signature'),process.env.STRIPE_WEBHOOK_SECRET))return json({error:'Invalid Stripe signature.'},400);
+  let event;try{event=JSON.parse(raw);}catch{return json({error:'Invalid Stripe payload.'},400);}
+  if(event?.type==='invoice.paid'){
+   const settled=await settleStripeInvoicePaid(db(),{email:'stripe-webhook'},event.data?.object||{});
+   return json({ok:true,received:true,settled:settled?.kind||null});
+  }
+  return json({ok:true,received:true,ignored:event?.type||null});
+ }
  if(action==='public')return json(await publicData());
  if(action==='survey'){
   const token=url.searchParams.get('token');if(!token)return json({error:'Survey link is invalid.'},400);
@@ -1054,7 +1022,7 @@ ${description}`;
    left join lateral (
     select actor,created_at from market.audit
     where (detail->>'id'=b.id::text or detail->>'booking_id'=b.id::text)
-      and (action ilike '%payment%' or action in ('booking paid','booking reinstated','paypal payment synced'))
+      and (action ilike '%payment%' or action in ('booking paid','booking reinstated','paypal payment synced','stripe payment received'))
     order by created_at desc limit 1
    ) au on true
    where b.status='paid' and coalesce(b.price,0)>0
@@ -1093,7 +1061,7 @@ ${description}`;
   // this per-date top-up recreates that day from Sep 19's setup and
   // adds only the September rows still missing.
   try{await topUpSeptemberTumblerCredits(sql);}catch(e){console.error('tumbler september top-up',e);}
-  return json({...(await publicData()),applicationAttempts,monthlyInvoices,paymentLog,importedAttendees:await sql`select * from market.imported_attendees order by created_at`,locations:await sql`select * from market.locations order by name`,allCategories:await sql`select * from market.categories order by name`,categoryLimits:await sql`select * from market.event_category_limits`,allEvents:await sql`select * from market.events order by date desc`,applications:await sql`select b.*,a.name,a.email,a.phone,a.billing_address,a.business,a.description,a.photos,a.category_id,a.exception_reason,a.referral_source,a.referral_group,a.ban_flagged,a.ban_match_reason,a.review_notes,a.user_id,a.vendor_id,a.agreements,a.regular_vendor,a.monthly_billing_amount,a.paypal_subscription_id,a.paypal_subscription_status,a.paypal_plan_id,a.coupon_code,e.date,e.start_time,e.end_time,l.name location,c.name category from market.bookings b join market.applications a on a.id=b.application_id join market.events e on e.id=b.event_id join market.locations l on l.id=e.location_id join market.categories c on c.id=a.category_id order by a.created_at desc`,coupons:await sql`select * from market.coupons order by created_at`,bans:await sql`select * from market.bans order by created_at desc`,vendorWarnings:await sql`select * from market.vendor_warnings order by created_at desc`,expenses:await sql`select x.*,e.date event_date from market.expenses x left join market.events e on e.id=x.event_id order by x.expense_date desc,x.created_at desc`,tumblerMade:await listTumblerMade(sql),settings:await sql`select * from market.settings`,mail:await sql`select id,recipient,subject,error,sent_at from market.outbox order by created_at desc limit 25`,waitlistOffers:await sql`select * from market.waitlist_offers order by created_at desc limit 500`,integrations:{mail:!!(process.env.RESEND_API_KEY&&process.env.MAIL_FROM),calendar:!!(process.env.GOOGLE_REFRESH_TOKEN&&process.env.GOOGLE_CLIENT_ID&&process.env.GOOGLE_CLIENT_SECRET),ai:!!process.env.OPENAI_API_KEY,paypal:!!(process.env.PAYPAL_CLIENT_ID&&process.env.PAYPAL_CLIENT_SECRET)}});
+  return json({...(await publicData()),applicationAttempts,monthlyInvoices,paymentLog,importedAttendees:await sql`select * from market.imported_attendees order by created_at`,locations:await sql`select * from market.locations order by name`,allCategories:await sql`select * from market.categories order by name`,categoryLimits:await sql`select * from market.event_category_limits`,allEvents:await sql`select * from market.events order by date desc`,applications:await sql`select b.*,a.name,a.email,a.phone,a.billing_address,a.business,a.description,a.photos,a.category_id,a.exception_reason,a.referral_source,a.referral_group,a.ban_flagged,a.ban_match_reason,a.review_notes,a.user_id,a.vendor_id,a.agreements,a.regular_vendor,a.monthly_billing_amount,a.paypal_subscription_id,a.paypal_subscription_status,a.paypal_plan_id,a.coupon_code,e.date,e.start_time,e.end_time,l.name location,c.name category from market.bookings b join market.applications a on a.id=b.application_id join market.events e on e.id=b.event_id join market.locations l on l.id=e.location_id join market.categories c on c.id=a.category_id order by a.created_at desc`,coupons:await sql`select * from market.coupons order by created_at`,bans:await sql`select * from market.bans order by created_at desc`,vendorWarnings:await sql`select * from market.vendor_warnings order by created_at desc`,expenses:await sql`select x.*,e.date event_date from market.expenses x left join market.events e on e.id=x.event_id order by x.expense_date desc,x.created_at desc`,tumblerMade:await listTumblerMade(sql),settings:await sql`select * from market.settings`,mail:await sql`select id,recipient,subject,error,sent_at from market.outbox order by created_at desc limit 25`,waitlistOffers:await sql`select * from market.waitlist_offers order by created_at desc limit 500`,integrations:{mail:!!(process.env.RESEND_API_KEY&&process.env.MAIL_FROM),calendar:!!(process.env.GOOGLE_REFRESH_TOKEN&&process.env.GOOGLE_CLIENT_ID&&process.env.GOOGLE_CLIENT_SECRET),ai:!!process.env.OPENAI_API_KEY,stripe:!!process.env.STRIPE_SECRET_KEY}});
  }
  if(action==='photo'){const path=url.searchParams.get('path');const [owner]=await sql`select id from market.applications where photos @> ${sql.json([path])}::jsonb limit 1`;if(!owner)return json({error:'Photo not found'},404);const {data,error}=await supa().storage.from('vendor-photos').createSignedUrl(path,120);if(error)throw Error('Could not open photo.');return json({url:data.signedUrl});}
  if(req.method!=='POST')return json({error:'Method not allowed'},405);
@@ -1584,7 +1552,7 @@ trinitycraftersmarket@gmail.com`;
   if(!u.admin)return json({error:'Organizer access only'},403);
   const [i]=await sql`select i.*,e.date,l.name location from market.imported_attendees i join market.events e on e.id=i.event_id join market.locations l on l.id=e.location_id where i.id=${p.id}`;
   if(!i)throw Error('Invoice not found.');if(!i.email)throw Error('Vendor has no email address.');
-  const invoiceSubject='Trinity Crafters Market invoice — '+nice(i.date),invoiceText='Hi '+(i.name||'Vendor')+',\n\nHere is your Trinity Crafters Market invoice for '+nice(i.date)+' at '+i.location+'.\n\nAmount due: '+money(i.invoice_amount||0)+(i.invoice_due_date?'\nDue date: '+nice(i.invoice_due_date):'')+'\n\nThank you,\nTrinity Crafters Market',invoiceHtml='<div style="font-family:Arial,sans-serif;max-width:680px;margin:auto;color:#173f38"><div style="background:#123f38;color:white;padding:28px 30px"><div style="font-size:13px;letter-spacing:2px;text-transform:uppercase">Trinity Crafters Market</div><h1 style="margin:8px 0 0;font-size:32px">Vendor Invoice</h1></div><div style="padding:28px 30px;border:1px solid #d7dfd7;border-top:0"><table style="width:100%;border-collapse:collapse;margin-bottom:24px"><tr><td style="vertical-align:top"><strong>Bill to</strong><br>'+htmlEsc(i.business||i.name)+'<br>'+htmlEsc(i.name||'')+'<br>'+htmlEsc(i.email||'')+'</td><td style="text-align:right;vertical-align:top"><strong>Status</strong><br>'+(i.payment_status==='paid'?'PAID':'AMOUNT DUE')+'<br><br><strong>Market date</strong><br>'+htmlEsc(nice(i.date))+'</td></tr></table><div style="border-top:1px solid #d7dfd7;border-bottom:1px solid #d7dfd7;padding:16px 0;margin-bottom:22px"><strong>Vendor space — '+htmlEsc(i.location||'Trinity Crafters Market')+'</strong><div style="float:right;font-size:20px;font-weight:bold">'+htmlEsc(money(i.invoice_amount||0))+'</div><div style="clear:both"></div></div>'+(i.invoice_due_date?'<p><strong>Due date:</strong> '+htmlEsc(nice(i.invoice_due_date))+'</p>':'')+'<p style="font-size:24px;text-align:right"><strong>Total '+(i.payment_status==='paid'?'paid':'due')+': '+htmlEsc(money(i.invoice_amount||0))+'</strong></p><p style="margin-top:34px;color:#586a64">Trinity Crafters Market<br>trinitycraftersmarket@gmail.com</p></div></div>';const queued=await queue(sql,i.email,invoiceSubject,invoiceText,invoiceHtml);
+  const invoiceSubject='Trinity Crafters Market invoice — '+nice(i.date),invoiceText='Hi '+(i.name||'Vendor')+',\n\nHere is your Trinity Crafters Market invoice for '+nice(i.date)+' at '+i.location+'.\n\nAmount due: '+money(i.invoice_amount||0)+(i.invoice_due_date?'\nDue date: '+nice(i.invoice_due_date):'')+'\n\n'+SEASTIDE_NOTE+'\n\nThank you,\nTrinity Crafters Market',invoiceHtml='<div style="font-family:Arial,sans-serif;max-width:680px;margin:auto;color:#173f38"><div style="background:#123f38;color:white;padding:28px 30px"><div style="font-size:13px;letter-spacing:2px;text-transform:uppercase">Trinity Crafters Market</div><h1 style="margin:8px 0 0;font-size:32px">Vendor Invoice</h1></div><div style="padding:28px 30px;border:1px solid #d7dfd7;border-top:0"><table style="width:100%;border-collapse:collapse;margin-bottom:24px"><tr><td style="vertical-align:top"><strong>Bill to</strong><br>'+htmlEsc(i.business||i.name)+'<br>'+htmlEsc(i.name||'')+'<br>'+htmlEsc(i.email||'')+'</td><td style="text-align:right;vertical-align:top"><strong>Status</strong><br>'+(i.payment_status==='paid'?'PAID':'AMOUNT DUE')+'<br><br><strong>Market date</strong><br>'+htmlEsc(nice(i.date))+'</td></tr></table><div style="border-top:1px solid #d7dfd7;border-bottom:1px solid #d7dfd7;padding:16px 0;margin-bottom:22px"><strong>Vendor space — '+htmlEsc(i.location||'Trinity Crafters Market')+'</strong><div style="float:right;font-size:20px;font-weight:bold">'+htmlEsc(money(i.invoice_amount||0))+'</div><div style="clear:both"></div></div>'+(i.invoice_due_date?'<p><strong>Due date:</strong> '+htmlEsc(nice(i.invoice_due_date))+'</p>':'')+'<p style="font-size:24px;text-align:right"><strong>Total '+(i.payment_status==='paid'?'paid':'due')+': '+htmlEsc(money(i.invoice_amount||0))+'</strong></p><p style="margin-top:34px;color:#586a64">Trinity Crafters Market — a Seastide Co. Your invoice and card charge will show Seastide.<br>trinitycraftersmarket@gmail.com</p></div></div>';const queued=await queue(sql,i.email,invoiceSubject,invoiceText,invoiceHtml);
   // §53/§40: confirm only THIS send — flush, then read the queued row
   // back. A failure elsewhere in the queue must not fail this request,
   // and a failed delivery reports the provider's reason instead of the
@@ -1760,7 +1728,7 @@ trinitycraftersmarket@gmail.com`;
    // §46: the Monthly billing flag writes only when the caller sends it —
    // the parked classic UI's vendor-save predates the flag and must not
    // clear it by omission (the saveVendorFlags preserve rule, mirrored).
-   await sql`update market.applications set name=coalesce(nullif(trim(${p.name||''}),''),name),business=coalesce(nullif(trim(${p.business||''}),''),business),email=lower(trim(${p.email||''})),phone=trim(${p.phone||''}),regular_vendor=${p.regular_vendor===true},monthly_billing_amount=${amount},monthly_billing_active=case when ${'monthly_billing' in p} then ${p.monthly_billing===true} else monthly_billing_active end,paypal_subscription_status=case when ${p.regular_vendor===true} then paypal_subscription_status else '' end where id=${p.id}`;
+   await sql`update market.applications set name=coalesce(nullif(trim(${p.name||''}),''),name),business=coalesce(nullif(trim(${p.business||''}),''),business),email=lower(trim(${p.email||''})),phone=trim(${p.phone||''}),regular_vendor=${p.regular_vendor===true},monthly_billing_amount=${amount},monthly_billing_active=case when ${'monthly_billing' in p} then ${p.monthly_billing===true} else monthly_billing_active end,paypal_subscription_status=paypal_subscription_status where id=${p.id}`;
   }
   await audit(sql,u,'vendor settings updated',{id:p.id,source:p.source||'application',email:p.email||'',regular_vendor:p.regular_vendor===true,monthly_billing_amount:amount,monthly_billing:('monthly_billing' in p)?p.monthly_billing===true:null});
   return json({ok:true});
@@ -1773,10 +1741,11 @@ trinitycraftersmarket@gmail.com`;
   if(row?.error)throw Error(row.error);
   return json({ok:!!row?.sent_at});
  }
- if(action==='paypal-test'){
+ if(action==='stripe-test'){
   if(!u.admin)return json({error:'Organizer access only'},403);
-  await paypalToken();
-  return json({ok:true,environment:process.env.PAYPAL_ENV==='live'?'live':'sandbox'});
+  if(!stripeConfigured())throw Error('Stripe is not connected yet.');
+  const acct=await stripeRequest('/v1/account');
+  return json({ok:true,account:acct.id||''});
  }
  if(action==='sync')return json(await syncCalendar());
  if(action==='review'){
@@ -1908,7 +1877,7 @@ trinitycraftersmarket@gmail.com`;
   const out=await sql.begin(async tx=>{await tx`select pg_advisory_xact_lock(708821)`;await expire(tx);return acceptOffer(tx,p.id,u);});
   await flushMail();
   // §63: a coupon-paid accept lands 'paid', not 'approved' — no invoice.
-  if(out.booking?.status==='approved'&&process.env.PAYPAL_CLIENT_ID&&process.env.PAYPAL_CLIENT_SECRET){try{const invoice=await createAndSendPayPalInvoice(sql,u,p.id);return json({ok:true,invoice_id:invoice.id,invoiced:true});}catch(e){await audit(sql,u,'paypal invoice failed',{id:p.id,error:String(e.message||e).slice(0,500)});return json({ok:true,approved:true,invoice_error:String(e.message||e)});}}
+  if(out.booking?.status==='approved'&&stripeConfigured()){try{const invoice=await createAndSendStripeInvoice(sql,u,p.id);return json({ok:true,invoice_id:invoice.id,invoiced:true});}catch(e){await audit(sql,u,'stripe invoice failed',{id:p.id,error:String(e.message||e).slice(0,500)});return json({ok:true,approved:true,invoice_error:String(e.message||e)});}}
   return json({ok:true,approved:true,event_id:out.event.id});
  }
  if(action==='waitlist-decline'){
@@ -1925,13 +1894,13 @@ trinitycraftersmarket@gmail.com`;
  await ensureHallway(sql);await ensureCoupons(sql);
  // §63: set inside the transaction when this approval settles a
  // $0 coupon booking as paid (read again after the transaction to
- // skip the PayPal invoice step).
+ // skip the Stripe invoice step).
  let couponPaid=false;
  if(p.status==='waitlist'){
   required(p.reason,'the wait-list reason',2000);
   const [pre]=await sql`select status,invoice_reference from market.bookings where id=${p.id}`;if(!pre)throw Error('Booking not found.');
   if(!['pending','approved','held','expired'].includes(pre.status))throw Error('Refresh the dashboard; this booking cannot be moved to the wait-list.');
-  if(pre.status==='held'&&pre.invoice_reference)await cancelPayPalInvoiceForWaitlist(pre.invoice_reference,p.reason.trim());
+  if(pre.status==='held'&&pre.invoice_reference)await voidStripeInvoiceForWaitlist(pre.invoice_reference);
  }
  await sql.begin(async tx=>{await tx`select pg_advisory_xact_lock(708821)`;await expire(tx);await ensureWaitlistSchema(tx);
  const [b]=await tx`select b.*,a.category_id,a.user_id,a.email,a.phone,a.name,a.business,c.vendor_limit from market.bookings b join market.applications a on a.id=b.application_id join market.categories c on c.id=a.category_id where b.id=${p.id}`;if(!b)throw Error('Booking not found.');
@@ -1970,20 +1939,19 @@ trinitycraftersmarket@gmail.com`;
  if(['approved','declined'].includes(p.status)){const [event]=await tx`select e.date,l.name location,l.address,l.market_name,e.title from market.events e join market.locations l on l.id=e.location_id where e.id=${b.event_id}`;const mail=decisionEmail({...b,status:p.status},event,p.reason?.trim()||'');await queue(tx,b.email,mail.subject,mail.body);if(p.status==='approved'){const day=marketDateLabel(event.date),link=(process.env.SITE_URL||'https://trinitylutzmarkets.com')+'/#account';await queue(tx,b.email,'Online check-in is ready — Trinity Crafters Market',`Hi ${b.name},\n\nYour vendor application for ${day} has been approved. Online check-in is now available.\n\nPlease sign in and choose your planned setup arrival time:\n${link}\n\nCompleting online check-in ahead of the market helps us make setup faster and keeps your arrival information on your vendor record.\n\nMarket: ${day}\nLocation: ${event.location}\n${event.address||''}\n\nThank you,\nTrinity Crafters Market\ntrinitycraftersmarket@gmail.com`);await audit(tx,u,'online check-in invitation queued',{id:b.id,event_id:b.event_id,email:b.email});}}
  if(p.status==='cancelled'){const [event]=await tx`select e.date,e.title,l.name location,l.market_name from market.events e join market.locations l on l.id=e.location_id where e.id=${b.event_id}`;const day=marketDateLabel(event.date),reason=p.reason.trim();await queue(tx,b.email,'Vendor booking cancelled — '+day,`Hi ${b.name||'Vendor'},\n\nThis confirms that your vendor booking for ${day} at ${event.market_name||event.title||'Trinity Crafters Market'} has been cancelled.\n\nCancellation reason: ${reason}\n\nThis cancellation email confirms that the booth has been released. It does not by itself issue a refund or credit.\n\nIf you have questions, reply to this email or contact trinitycraftersmarket@gmail.com.\n\nThank you,\nTrinity Crafters Market`);await scanWaitlist(tx,b.event_id,{space:b.space,actor:u});}
  if(p.status==='waitlist'){const [event]=await tx`select e.date,e.title,l.name location,l.market_name from market.events e join market.locations l on l.id=e.location_id where e.id=${b.event_id}`;const day=marketDateLabel(event.date),reason=p.reason.trim();await queue(tx,b.email,'Moved to the wait-list — '+day,`Hi ${b.name||'Vendor'},\n\nYour vendor request for ${day} at ${event.market_name||event.title||'Trinity Crafters Market'} has been moved to the wait-list.\n\nReason: ${reason}\n\nYour booth is not reserved while you are on the wait-list. If a space becomes available, we will contact you. If you previously received an unpaid invoice for this date, please do not pay it while you are on the wait-list.\n\nIf you have questions, reply to this email or contact trinitycraftersmarket@gmail.com.\n\nThank you,\nTrinity Crafters Market`);}
- });if(['approved','declined','cancelled','waitlist'].includes(p.status))await flushMail();if(p.status==='approved'&&!couponPaid&&process.env.PAYPAL_CLIENT_ID&&process.env.PAYPAL_CLIENT_SECRET){try{const invoice=await createAndSendPayPalInvoice(sql,u,p.id);return json({ok:true,invoice_id:invoice.id,invoiced:true});}catch(e){await audit(sql,u,'paypal invoice failed',{id:p.id,error:String(e.message||e).slice(0,500)});return json({ok:true,approved:true,invoice_error:String(e.message||e)});}}return json({ok:true});
+ });if(['approved','declined','cancelled','waitlist'].includes(p.status))await flushMail();if(p.status==='approved'&&!couponPaid&&stripeConfigured()){try{const invoice=await createAndSendStripeInvoice(sql,u,p.id);return json({ok:true,invoice_id:invoice.id,invoiced:true});}catch(e){await audit(sql,u,'stripe invoice failed',{id:p.id,error:String(e.message||e).slice(0,500)});return json({ok:true,approved:true,invoice_error:String(e.message||e)});}}return json({ok:true});
  }
- if(action==='paypal-invoice'){
+ if(action==='stripe-invoice'){
   if(!u.admin)return json({error:'Organizer access only'},403);
-  const invoice=await createAndSendPayPalInvoice(sql,u,p.id);
+  const invoice=p.imported?await createAndSendStripeInvoiceImported(sql,u,p.id):await createAndSendStripeInvoice(sql,u,p.id);
   return json({ok:true,invoice_id:invoice.id});
  }
- if(action==='paypal-sync'){
+ if(action==='stripe-sync'){
   if(!u.admin)return json({error:'Organizer access only'},403);
-  const [b]=await sql`select * from market.bookings where id=${p.id}`;if(!b?.invoice_reference)throw Error('No PayPal invoice is linked to this booking.');
-  const inv=await paypalRequest('/v2/invoicing/invoices/'+encodeURIComponent(b.invoice_reference));
-  if(['PAID','MARKED_AS_PAID','PAID_EXTERNAL'].includes(inv.status)){
-   await sql.begin(async tx=>{await tx`update market.bookings set status='paid',payment_reference=${b.invoice_reference},payment_method='PayPal',paid_at=coalesce(paid_at,now()) where id=${b.id} and status in ('approved','held','expired')`;await audit(tx,u,'paypal payment synced',{id:b.id,invoice_id:b.invoice_reference,status:inv.status});});
-  }
+  const [b]=await sql`select * from market.bookings where id=${p.id}`;if(!b?.invoice_reference)throw Error('No Stripe invoice is linked to this booking.');
+  const inv=await fetchStripeInvoice(b.invoice_reference);
+  if(!inv)throw Error('Stripe invoice could not be read. Check the Stripe connection.');
+  if(inv.status==='paid')await settleStripeInvoicePaid(sql,u,inv);
   return json({ok:true,status:inv.status});
  }
  if(action==='social-products'){

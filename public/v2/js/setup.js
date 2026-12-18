@@ -6,10 +6,10 @@
 // in the shared sheet system, every mutation re-fetches, and a save only
 // ever sends the fields it means to change (§5 R-7: the event-capacity
 // floor now bites only when capacity is actually reduced, server-side).
-import { api, esc, money, nice, niceShort, clock, getToken } from './api.js?v=20261205-133';
-import { standardizeArea, findVendorSpot, spotLabel } from './floorplan.js?v=20261205-133';
-import { vendorIdentityKey, normalizeSpace } from './data.js?v=20261205-133';
-import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261205-133';
+import { api, esc, money, nice, niceShort, clock, getToken } from './api.js?v=20261217-137';
+import { standardizeArea, findVendorSpot, spotLabel } from './floorplan.js?v=20261217-137';
+import { vendorIdentityKey, normalizeSpace } from './data.js?v=20261217-137';
+import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261217-137';
 
 const stamp = v => v ? new Date(v).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
 const intOr = (v, f) => { const n = parseInt(v, 10); return Number.isInteger(n) && n >= 0 ? n : f; };
@@ -432,7 +432,7 @@ export function renderConnections(ctx, root) {
       <div class="card content-card">
         <div class="conn-row"><div><strong>Database &amp; verified-email accounts</strong><div class="contact">Connected</div></div><span class="status ok">Connected</span></div>
         ${row('Email notifications', !!i.mail, '<button class="btn small" id="su-test-email">Send test email</button>')}
-        ${row('PayPal invoicing', !!i.paypal, '<button class="btn small" id="su-test-paypal">Test PayPal</button>')}
+        ${row('Stripe invoicing', !!i.stripe, '<button class="btn small" id="su-test-stripe">Test Stripe</button>')}
         ${row('Google Calendar', !!i.calendar, '<button class="btn small" id="su-sync-2">Sync calendar now</button>')}
         <p class="note">Last calendar sync: ${esc(setting('last_sync') || 'Not yet synced')}<br>Calendar notice: ${esc(setting('sync_error') || 'None')}</p>
         ${row('AI writing', !!i.ai)}
@@ -444,8 +444,8 @@ export function renderConnections(ctx, root) {
       ${m.error ? `<p class="note flag-note">${esc(m.error)}</p>` : ''}</article>`).join('') || '<div class="card empty-card">No notifications yet.</div>'}</div>`;
     const test = root.querySelector('#su-test-email');
     if (test) test.onclick = async () => { try { await api('email-test', {}); ctx.toast('Test email sent. Check your inbox.'); await ctx.refreshAdmin(); draw(); } catch (e) { ctx.toast(e.message, true); } };
-    const pay = root.querySelector('#su-test-paypal');
-    if (pay) pay.onclick = async () => { try { const v = await api('paypal-test', {}); ctx.toast('PayPal connection successful (' + v.environment + ').'); } catch (e) { ctx.toast(e.message, true); } };
+    const pay = root.querySelector('#su-test-stripe');
+    if (pay) pay.onclick = async () => { try { await api('stripe-test', {}); ctx.toast('Stripe connection successful.'); } catch (e) { ctx.toast(e.message, true); } };
     const sync = root.querySelector('#su-sync-2');
     if (sync) sync.onclick = async () => { try { const r = await api('sync', {}); ctx.toast(r.added + ' new dates added. ' + r.flagged + ' dates need review.'); await ctx.refreshAdmin(); draw(); } catch (e) { ctx.toast(e.message, true); } };
   }

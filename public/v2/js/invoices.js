@@ -3,7 +3,7 @@
 // builder (js/money.js) so its totals always match the Payment Log.
 // Ported from the legacy invoiceCenter(): same stats, same filters, same
 // per-kind actions (imported-invoice-status / -update / -email / -void,
-// paypal-invoice / paypal-sync), plus the manual-payment sheet
+// stripe-invoice / stripe-sync), plus the manual-payment sheet
 // (vendor-payment) the Attendees panel uses, and a receipts strip fed by
 // vendor-list payments (vendor-receipt, with receipt_sent_at shown).
 // Mutations re-fetch the admin payload, then re-render (§1 rule 1).
@@ -14,8 +14,8 @@
 // imported rows, monthly-invoices record-payment for monthly rows).
 // Cancelled monthly invoices no longer appear here at all (money.js:
 // they are due $0, not receivables).
-import { api, esc, getToken, money, nice, niceShort, marketName } from './api.js?v=20261205-133';
-import { invoiceRows, invoiceStats, isOverdue, isDueSoon, overdueDays } from './money.js?v=20261205-133';
+import { api, esc, getToken, money, nice, niceShort, marketName } from './api.js?v=20261217-137';
+import { invoiceRows, invoiceStats, isOverdue, isDueSoon, overdueDays } from './money.js?v=20261217-137';
 
 let view = { q: '', status: '', eventId: '' };
 
@@ -34,11 +34,13 @@ export function renderInvoices(ctx, root) {
         <label class="picker-label">Market date<select id="v2-inv-event" class="picker"></select></label>
       </div>
     </div>
+    <div id="v2-inv-stripe-state"></div>
     <div id="v2-inv-list"></div>
     <h3 class="section-title">Recent recorded payments &amp; receipts</h3>
     <div id="v2-inv-receipts"><div class="card empty-card">Loading recorded payments…</div></div>`;
 
   const admin = () => ctx.state.admin;
+  const stripeOn = () => !!(admin() && admin().integrations && admin().integrations.stripe);
   const findRow = (kind, id) => invoiceRows(admin()).find(x => x.kind === kind && String(x.id) === String(id));
   // §49: monthly-invoice payments live in the monthly-invoices function
   // (same transport as Monthly Billing) — the Invoice Center records and
@@ -84,7 +86,7 @@ export function renderInvoices(ctx, root) {
       <p><strong>${esc(x.business || x.name || 'Vendor')}</strong>${x.event ? '<br>' + esc(nice(x.event.date)) : ''}</p>
       <form id="v2-inv-pay-form">
         <label class="sheet-field">Amount ($)<input name="amount" type="number" min="0.01" step="0.01" value="${(x.amount / 100).toFixed(2)}" required></label>
-        <label class="sheet-field">Payment method<select name="payment_method"><option>GoDaddy Payments</option><option>PayPal</option><option>Cash</option><option>Check</option><option>Other</option></select></label>
+        <label class="sheet-field">Payment method<select name="payment_method"><option>GoDaddy Payments</option><option>Stripe</option><option>PayPal</option><option>Cash</option><option>Check</option><option>Other</option></select></label>
         <label class="sheet-field">Date paid<input name="paid_at" type="date" value="${todayET()}" required></label>
         <label class="sheet-field">Note<input name="note" placeholder="Optional note or transaction reference"></label>
         <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Cancel</button><button class="btn primary">Record payment &amp; mark paid</button></div>
@@ -110,7 +112,7 @@ export function renderInvoices(ctx, root) {
       <p><strong>${esc(x.business || x.name || 'Vendor')}</strong>${x.event ? '<br>' + esc(nice(x.event.date)) : ''}</p>
       <form id="v2-inv-imp-pay-form">
         <label class="sheet-field">Amount ($)<input name="amount" type="number" min="0.01" step="0.01" value="${(x.amount / 100).toFixed(2)}" required></label>
-        <label class="sheet-field">Payment method<select name="payment_method"><option>GoDaddy Payments</option><option>PayPal</option><option>Cash</option><option>Check</option><option>Other</option></select></label>
+        <label class="sheet-field">Payment method<select name="payment_method"><option>GoDaddy Payments</option><option>Stripe</option><option>PayPal</option><option>Cash</option><option>Check</option><option>Other</option></select></label>
         <label class="sheet-field">Date paid<input name="paid_at" type="date" value="${todayET()}" required></label>
         <label class="sheet-field">Note<input name="note" placeholder="Optional note or transaction reference"></label>
         <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Cancel</button><button class="btn primary">Record payment &amp; mark paid</button></div>
@@ -133,7 +135,7 @@ export function renderInvoices(ctx, root) {
       <p><strong>${esc(x.business || x.vendor_name || 'Vendor')}</strong> · ${esc(x.billing_period || '')} · Balance due: ${money(x.amount)}</p>
       <form id="v2-inv-mi-pay-form">
         <label class="sheet-field">Amount ($)<input name="amount" type="number" min="0.01" step="0.01" value="${(x.amount / 100).toFixed(2)}" required></label>
-        <label class="sheet-field">Payment method<select name="payment_method"><option>Cash</option><option>Credit Card</option><option>GoDaddy Payments</option><option>GoDaddy Invoice</option><option>PayPal</option><option>Check</option><option>Other</option></select></label>
+        <label class="sheet-field">Payment method<select name="payment_method"><option>Cash</option><option>Credit Card</option><option>Stripe</option><option>GoDaddy Payments</option><option>GoDaddy Invoice</option><option>PayPal</option><option>Check</option><option>Other</option></select></label>
         <label class="sheet-field">Date paid<input name="paid_at" type="date" value="${todayET()}" required></label>
         <label class="sheet-field">Comment<input name="comment" placeholder="Optional note (e.g. paid at the market)"></label>
         <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Cancel</button><button class="btn primary">Record payment</button></div>
@@ -200,16 +202,18 @@ export function renderInvoices(ctx, root) {
   function actionsHtml(x) {
     const id = esc(x.id), kind = esc(x.kind);
     if (x.kind === 'imported') return `
+      ${x.paystatus !== 'paid' && stripeOn() ? `<button class="btn primary small" data-act="imp-stripe" data-kind="${kind}" data-id="${id}">Send Stripe invoice</button>` : ''}
       ${x.paystatus !== 'paid' ? `<button class="btn primary small" data-act="imp-record" data-kind="${kind}" data-id="${id}">Record payment</button>` : ''}
       <button class="btn primary small" data-act="imp-status" data-kind="${kind}" data-id="${id}" data-status="${x.paystatus === 'paid' ? 'unpaid' : 'paid'}">${x.paystatus === 'paid' ? 'Mark unpaid' : 'Mark invoice paid'}</button>
       <button class="btn small" data-act="imp-email" data-kind="${kind}" data-id="${id}">Email invoice</button>
       <button class="btn small" data-act="imp-edit" data-kind="${kind}" data-id="${id}">Edit invoice</button>
       <button class="btn small danger" data-act="imp-void" data-kind="${kind}" data-id="${id}">Void invoice</button>`;
     if (x.kind === 'regular') return `
-      ${x.status === 'approved' ? `<button class="btn primary small" data-act="pp-invoice" data-kind="${kind}" data-id="${id}">Create &amp; send PayPal invoice</button>` : ''}
-      ${x.status === 'held' ? `<button class="btn primary small" data-act="pp-sync" data-kind="${kind}" data-id="${id}">Check PayPal payment</button>` : ''}
+      ${x.status === 'approved' ? (stripeOn() ? `<button class="btn primary small" data-act="st-invoice" data-kind="${kind}" data-id="${id}">Create &amp; send Stripe invoice</button>` : '<span class="note">Stripe is not connected yet — invoices can\'t be sent until Stripe is connected.</span>') : ''}
+      ${x.status === 'held' ? `<button class="btn primary small" data-act="st-sync" data-kind="${kind}" data-id="${id}">Check Stripe payment</button>` : ''}
       ${x.paystatus !== 'paid' ? `<button class="btn small" data-act="record" data-kind="${kind}" data-id="${id}">Record payment</button>` : ''}`;
     if (x.kind === 'monthly') return `
+      ${x.paystatus !== 'paid' && x.status !== 'cancelled' && stripeOn() ? `<button class="btn primary small" data-act="mi-stripe" data-kind="${kind}" data-id="${id}">Send Stripe invoice</button>` : ''}
       ${x.paystatus !== 'paid' && x.status !== 'cancelled' ? `<button class="btn primary small" data-act="mi-record" data-kind="${kind}" data-id="${id}">Record payment</button>` : ''}
       ${x.status !== 'cancelled' ? `<button class="btn small" data-act="mi-edit" data-kind="${kind}" data-id="${id}">Edit charges</button>` : ''}`;
     return '';
@@ -238,6 +242,8 @@ export function renderInvoices(ctx, root) {
 
   function draw() {
     const a = admin();
+    const stateBox = root.querySelector('#v2-inv-stripe-state');
+    if (stateBox) stateBox.innerHTML = stripeOn() ? '' : '<div class="card empty-card"><p><strong>Stripe is not connected yet.</strong></p><p class="muted">Connect Stripe to send invoices and take card payments. Trinity Crafters Market is a Seastide Co. — vendor invoices and card charges will show Seastide.</p></div>';
     const rows = invoiceRows(a);
     const stats = invoiceStats(rows);
     root.querySelector('#v2-inv-summary').innerHTML = `
@@ -279,12 +285,16 @@ export function renderInvoices(ctx, root) {
       else if (act === 'imp-edit') editSheet(x);
       else if (act === 'imp-void') confirmSheet('Void this invoice?', 'This removes the amount due but does not cancel the vendor booking.', 'Void invoice', true,
         () => mutate(() => api('imported-invoice-void', { id: x.id }), 'Invoice voided.'));
-      else if (act === 'pp-invoice') confirmSheet('Send a PayPal invoice?', `Create and email <strong>${esc(x.business || x.name || 'this vendor')}</strong> a PayPal invoice now? The 24-hour payment hold starts immediately after PayPal sends it.`, 'Create & send', false,
-        () => mutate(async () => { const r = await api('paypal-invoice', { id: x.id }); ctx.toast('PayPal invoice ' + r.invoice_id + ' was sent.'); }, null));
-      else if (act === 'pp-sync') mutate(async () => {
-        const r = await api('paypal-sync', { id: x.id });
-        ctx.toast(['PAID', 'MARKED_AS_PAID', 'PAID_EXTERNAL'].includes(r.status) ? 'Payment confirmed — booking marked paid.' : 'PayPal invoice status: ' + r.status);
+      else if (act === 'st-invoice') confirmSheet('Send a Stripe invoice?', `Create and email <strong>${esc(x.business || x.name || 'this vendor')}</strong> a Stripe invoice now? The 24-hour payment hold starts immediately after Stripe sends it. Trinity Crafters Market is a Seastide Co. — the invoice and card charge will show Seastide.`, 'Create & send', false,
+        () => mutate(async () => { const r = await api('stripe-invoice', { id: x.id }); ctx.toast('Stripe invoice ' + r.invoice_id + ' was sent.'); }, null));
+      else if (act === 'st-sync') mutate(async () => {
+        const r = await api('stripe-sync', { id: x.id });
+        ctx.toast(r.status === 'paid' ? 'Payment confirmed — booking marked paid.' : 'Stripe invoice status: ' + r.status);
       }, null);
+      else if (act === 'imp-stripe') confirmSheet('Send a Stripe invoice?', `Email <strong>${esc(x.business || x.name || 'this vendor')}</strong> a Stripe invoice for ${money(x.amount)} now? Trinity Crafters Market is a Seastide Co. — the invoice and card charge will show Seastide.`, 'Send invoice', false,
+        () => mutate(() => api('stripe-invoice', { id: x.id, imported: true }), 'Stripe invoice sent.'));
+      else if (act === 'mi-stripe') confirmSheet('Send a Stripe invoice?', `Email <strong>${esc(x.business || x.vendor_name || 'this vendor')}</strong> a Stripe invoice for the ${esc(x.billing_period || '')} balance of ${money(x.amount)} now? Trinity Crafters Market is a Seastide Co. — the invoice and card charge will show Seastide.`, 'Send invoice', false,
+        () => mutate(() => miCall('stripe-send', { id: x.id }), 'Stripe invoice sent.'));
       else if (act === 'record') paySheet(x);
       else if (act === 'mi-record') monthlyPaySheet(x);
       else if (act === 'mi-edit') editItemSheet(x);

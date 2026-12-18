@@ -1,19 +1,8 @@
 import {ready,db,flushMail,queue,audit,supa} from '../../server/core.mjs';
 import {syncCalendar} from '../../server/sync.mjs';
 import {scanAllFutureWaitlists,scanWaitlist,sweepWaitlist} from '../../server/waitlist.mjs';
+import {stripeConfigured,fetchStripeInvoice,settleStripeInvoicePaid} from '../../server/stripe.mjs';
 
-const paypalBase=()=>process.env.PAYPAL_ENV==='live'?'https://api-m.paypal.com':'https://api-m.sandbox.paypal.com';
-async function paypalToken(){
- if(!process.env.PAYPAL_CLIENT_ID||!process.env.PAYPAL_CLIENT_SECRET)return null;
- const auth=Buffer.from(process.env.PAYPAL_CLIENT_ID+':'+process.env.PAYPAL_CLIENT_SECRET).toString('base64');
- const r=await fetch(paypalBase()+'/v1/oauth2/token',{method:'POST',headers:{Authorization:'Basic '+auth,'Content-Type':'application/x-www-form-urlencoded'},body:'grant_type=client_credentials',signal:AbortSignal.timeout(10000)});
- if(!r.ok)return null; const v=await r.json(); return v.access_token||null;
-}
-async function paypalInvoiceStatus(token,id){
- if(!token||!id)return null;
- try{const r=await fetch(paypalBase()+'/v2/invoicing/invoices/'+encodeURIComponent(id),{headers:{Authorization:'Bearer '+token,'Accept':'application/json'},signal:AbortSignal.timeout(10000)});if(!r.ok)return null;const v=await r.json();return v.status||null;}catch{return null;}
-}
-const paidStatuses=new Set(['PAID','MARKED_AS_PAID','PAID_EXTERNAL']);
 const dateOnly=v=>{
  const ymd=v instanceof Date?v.toISOString().slice(0,10):(String(v??'').match(/\d{4}-\d{2}-\d{2}/)?.[0]||'');
  return ymd?new Date(ymd+'T12:00:00Z'):null;
@@ -29,8 +18,8 @@ const displayDate=v=>{
 // unchanged for everyone else; this ladder runs first each sweep so its
 // rungs fire on bookings that are still held when a mark passes).
 // Audience: bookings still 'held' with a manually recorded invoice
-// reference whose market has not started. PayPal holds are excluded —
-// their invoice_reference is a PayPal invoice id, not a GoDaddy
+// reference whose market has not started. Stripe holds are excluded —
+// their invoice_reference is a Stripe invoice id (in_…), not a GoDaddy
 // reference, and their sends/sync live in the legacy path. Vendors
 // flagged payment_reminder_exempt are excluded from every rung,
 // including the close-out (see the seed below).
@@ -76,8 +65,8 @@ async function sweepInvoiceHoldLadder(){
  const rows=await sql`
   select b.id,b.event_id,b.invoice_reference,b.hold_until,b.price,b.space,b.invoice_reminder1_sent_at,b.invoice_reminder2_sent_at,
     a.name,a.business,a.email,e.date,l.name location,
-    coalesce((select max(x.created_at) from market.audit x where x.detail->>'id'=b.id::text and x.action in ('paypal invoice sent','booking held')),b.hold_until-interval '24 hours') as held_at,
-    exists(select 1 from market.audit x where x.detail->>'id'=b.id::text and x.action='paypal invoice sent') as paypal_hold,
+    coalesce((select max(x.created_at) from market.audit x where x.detail->>'id'=b.id::text and x.action in ('stripe invoice sent','booking held')),b.hold_until-interval '24 hours') as held_at,
+    exists(select 1 from market.audit x where x.detail->>'id'=b.id::text and x.action='stripe invoice sent') as stripe_hold,
     ((e.date+coalesce(e.start_time,time '10:00'))-interval '48 hours' <= (now() at time zone 'America/New_York')) as closeout_due,
     ((e.date+coalesce(e.start_time,time '10:00'))-interval '72 hours' <= (now() at time zone 'America/New_York')) as rung2_due
   from market.bookings b
@@ -89,7 +78,7 @@ async function sweepInvoiceHoldLadder(){
     and not coalesce(a.payment_reminder_exempt,false)
     and (e.date+coalesce(e.start_time,time '10:00')) > (now() at time zone 'America/New_York')`;
  for(const b of rows){
-  if(b.paypal_hold)continue;
+  if(b.stripe_hold)continue;
   const day=displayDate(b.date),space=b.space==='indoor'?'Indoor':'Outdoor',amount='$'+(Number(b.price)/100).toFixed(2);
   if(b.closeout_due){
    // Close-out: the held spot is released and the booking moves to the
@@ -145,26 +134,23 @@ async function sweepInvoiceHoldLadder(){
 }
 
 async function handleHeldPayments(){
- const sql=db(),token=await paypalToken();
+ const sql=db();
  const held=await sql`
   select b.id,b.event_id,b.invoice_reference,b.hold_until,b.price,b.space,a.name,a.business,a.email,a.payment_reminder_exempt,e.date,l.name location,
-    coalesce((select max(x.created_at) from market.audit x where x.detail->>'id'=b.id::text and x.action in ('paypal invoice sent','booking held')),b.hold_until-interval '24 hours') as held_at
+    coalesce((select max(x.created_at) from market.audit x where x.detail->>'id'=b.id::text and x.action in ('stripe invoice sent','booking held')),b.hold_until-interval '24 hours') as held_at
   from market.bookings b
   join market.applications a on a.id=b.application_id
   join market.events e on e.id=b.event_id
   join market.locations l on l.id=e.location_id
   where b.status='held'`;
  for(const b of held){
-  if(b.invoice_reference&&token){
-   const ps=await paypalInvoiceStatus(token,b.invoice_reference);
-   if(paidStatuses.has(ps)){
-    await sql.begin(async tx=>{await tx`update market.bookings set status='paid',payment_reference=${b.invoice_reference},payment_method='PayPal',paid_at=coalesce(paid_at,now()),hold_until=null where id=${b.id} and status='held'`;await audit(tx,'system','paypal payment auto-synced',{id:b.id,invoice_id:b.invoice_reference,status:ps});});
-    continue;
-   }
+  if(b.invoice_reference&&stripeConfigured()){
+   const inv=await fetchStripeInvoice(b.invoice_reference);
+   if(inv?.status==='paid'){await settleStripeInvoicePaid(sql,'system',inv,'stripe payment auto-synced');continue;}
   }
   // §45: vendors exempt from payment reminders (Pat's Potions — pays on
   // the 1st by arrangement) are skipped by the reminder AND the
-  // auto-cancel alike; the PayPal paid-sync above still settles a paid
+  // auto-cancel alike; the Stripe paid-sync above still settles a paid
   // invoice. Everyone else's 24-hour rule is unchanged.
   if(b.payment_reminder_exempt)continue;
   const heldAt=new Date(b.held_at),remindAt=new Date(heldAt.getTime()+12*3600000),cancelAt=new Date(heldAt.getTime()+24*3600000),now=new Date();
