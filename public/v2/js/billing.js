@@ -10,8 +10,8 @@
 // email-receipt against the shared vendor_payments ledger. Due is the
 // BALANCE (total − paid_total, which the list attaches per invoice); a
 // partially covered invoice carries the stored status 'partial'.
-import { api, esc, getToken, nice } from './api.js?v=20261217-141';
-import { monthlyRoster, rosterPrefill, cleanEmail } from './roster.js?v=20261217-141';
+import { api, esc, getToken, nice } from './api.js?v=20261217-142';
+import { monthlyRoster, rosterPrefill, cleanEmail } from './roster.js?v=20261217-142';
 
 const usd = n => '$' + (Number(n || 0) / 100).toFixed(2);
 const DISCOUNT_REASONS = ['Barter', 'Free day', 'Credit applied', 'Rate adjustment', 'Tumbler credit', 'Other'];
@@ -30,10 +30,19 @@ const PAY_METHODS = ['Cash', 'Credit Card', 'Stripe', 'GoDaddy Payments', 'PayPa
 // "Loading invoices…" forever (Scott's phone, Dec 17, 2026, while the
 // server was verified healthy). Scoped to this screen's own
 // transport: miCall aborts via AbortController; the shared api()
-// helper takes no signal, so vendor-list races the same deadline —
-// a timeout rejects into the error card, while any other failure
-// keeps the old degrade-to-empty behavior.
+// helper takes no signal, so vendor-list races the same deadline.
+// §142: vendorList NEVER rejects — not even on timeout. The vendor
+// data only feeds the Add Bill picker and the roster/Bill All
+// prefill amounts; §141 let a vendor-list timeout kill the whole
+// screen even when the invoices themselves loaded fine. Now any
+// vendor-list failure degrades to an empty list and load() patches
+// the real data in when (if) it lands. The timeout stays 20s: the
+// Dec 17 failures were server-side stalls (the monthly-invoices GET
+// ran an ALTER TABLE on every request — fixed server-side in §142),
+// not a steady slow query, so a longer wait would only make Scott
+// stare at a spinner longer before the same failure.
 const FETCH_TIMEOUT_MS = 20000;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 const timeoutError = () => { const e = Error('That took too long — check your connection and try again.'); e.timedOut = true; return e; };
 async function miCall(action, body) {
   const ctl = new AbortController();
@@ -61,10 +70,7 @@ async function vendorList() {
       api('vendor-list'),
       new Promise((_, reject) => { timer = setTimeout(() => reject(timeoutError()), FETCH_TIMEOUT_MS); })
     ]);
-  } catch (e) {
-    if (e && e.timedOut) throw e;
-    return [];
-  } finally { clearTimeout(timer); }
+  } catch { return []; } finally { clearTimeout(timer); }
 }
 const printUrl = id => '/.netlify/functions/monthly-invoices?action=print&id=' + encodeURIComponent(id) + '&token=' + encodeURIComponent(id);
 
@@ -96,6 +102,14 @@ export function renderBilling(ctx, root) {
   // backstop, and its sequence stamp keeps a slower earlier load from
   // overwriting a newer one.
   let loadSeq = 0;
+  // §142: shellDrawn marks that a full screen (shell + roster + list)
+  // is on display, so a BACKSTOP load (after a save, a delete, a Bill
+  // All run) may fail softly instead of replacing good work with the
+  // hard error card. vendorsReadyHook is drawShell's way of letting a
+  // late vendor-list arrival patch the picker/roster/Bill All panel
+  // after the invoices already rendered without it.
+  let shellDrawn = false;
+  let vendorsReadyHook = null;
   const applyInvoiceRow = row => {
     if (!row || !row.id) return;
     const ix = invoices.findIndex(x => String(x.id) === String(row.id));
@@ -118,40 +132,80 @@ export function renderBilling(ctx, root) {
   // Retry button — never on the "Loading invoices…" placeholder
   // forever. Retry re-runs load(), which on success rebuilds the
   // whole screen (shell, roster, list and the Bill All panel).
-  const showLoadError = () => {
-    slot.innerHTML = `<div class="card empty-card"><p><strong>Invoices couldn't load</strong> — check your connection and try again.</p><div class="sheet-actions"><button class="btn primary" id="v2-bill-retry">Retry</button></div></div>`;
+  // §142: the card now shows the REAL error in small text under the
+  // main line — the generic card left the Dec 17 failures blind (no
+  // way to tell a timeout from an expired session from a screenshot).
+  // An auth-shaped error gets its own wording: the fix for an expired
+  // session is signing out and back in, not retrying.
+  const showLoadError = (err) => {
+    const msg = String((err && err.message) || '');
+    const auth = /sign in to continue|organizer access only/i.test(msg);
+    slot.innerHTML = `<div class="card empty-card">
+      ${auth
+        ? `<p><strong>Your session has expired</strong> — sign out and back in, then tap Retry.</p>`
+        : `<p><strong>Invoices couldn't load</strong> — check your connection and try again.</p>`}
+      ${msg ? `<p class="note">Details: ${esc(msg)}</p>` : ''}
+      <div class="sheet-actions"><button class="btn primary" id="v2-bill-retry">Retry</button></div></div>`;
     slot.querySelector('#v2-bill-retry').onclick = () => {
       slot.innerHTML = '<div class="card empty-card">Loading invoices…</div>';
       load();
     };
   };
-  const load = async () => {
+  // §142: the load is SPLIT. The invoice list is the screen — it
+  // renders as soon as it lands, with one silent automatic retry
+  // (short backoff) before any failure is surfaced. The vendor list
+  // starts in parallel but only feeds the Add Bill picker and the
+  // roster/Bill All prefill: the shell draws with it if it arrives
+  // within a short grace of the invoices, and a later arrival patches
+  // those pieces in via vendorsReadyHook — it can no longer fail or
+  // stall the screen. opts.soft is for backstop loads after work that
+  // already succeeded (a save, a delete, a Bill All run): if the
+  // screen is already drawn, a refresh failure keeps the screen and
+  // reports through opts.onSoftFail instead of nuking everything
+  // into the hard error card (Dec 17: the card appeared right after
+  // a successful Bill All run and read as "the run failed").
+  // Returns true when the screen is current, false when it isn't.
+  const load = async (opts = {}) => {
     const seq = ++loadSeq;
-    try {
-      const [inv, vend] = await Promise.all([
-        miCall(null),
-        vendorList()
-      ]);
-      if (seq !== loadSeq) return; // a newer load already won
-      invoices = inv.invoices || [];
-      vendors = vend || [];
-      drafts.clear();
-      if (view.month === null) {
-        const periods = [...new Set(invoices.map(i => String(i.billing_period || '')).filter(Boolean))];
-        view.month = periods.includes(currentMonth) ? currentMonth : '';
+    const vendP = vendorList(); // never rejects (§142)
+    let lastErr = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const inv = await miCall(null);
+        if (seq !== loadSeq) return true; // a newer load already won
+        invoices = inv.invoices || [];
+        drafts.clear();
+        if (view.month === null) {
+          const periods = [...new Set(invoices.map(i => String(i.billing_period || '')).filter(Boolean))];
+          view.month = periods.includes(currentMonth) ? currentMonth : '';
+        }
+        const vend = await Promise.race([vendP, sleep(2500).then(() => null)]);
+        if (vend) vendors = vend;
+        if (seq !== loadSeq) return true;
+        drawShell();
+        shellDrawn = true;
+        if (!vend) vendP.then(v => {
+          if (seq !== loadSeq || !v || !v.length) return;
+          vendors = v;
+          if (vendorsReadyHook) vendorsReadyHook();
+        });
+        return true;
+      } catch (e) {
+        lastErr = e;
+        if (attempt === 0) await sleep(1500); // one silent retry, short backoff
       }
-      drawShell();
-    } catch (e) {
-      if (seq !== loadSeq) return; // a newer load already won
-      showLoadError();
     }
+    if (seq !== loadSeq) return false; // a newer load already won
+    if (opts.soft && shellDrawn) { if (opts.onSoftFail) opts.onSoftFail(lastErr); return false; }
+    showLoadError(lastErr);
+    return false;
   };
   const mutate = async (call, okMsg) => {
     try {
       const result = await call();
       applyInvoiceRow(result?.invoice);
-      await load();
-      if (okMsg) ctx.toast(okMsg);
+      const refreshed = await load({ soft: true });
+      if (okMsg) ctx.toast(refreshed ? okMsg : okMsg + ' The list couldn\'t refresh — it will catch up next time this screen loads.', !refreshed);
     } catch (e) { ctx.toast(e.message, true); }
   };
 
@@ -443,8 +497,8 @@ export function renderBilling(ctx, root) {
       try {
         const r = await miCall('delete', { id: i.id });
         removeInvoiceRow(r?.deleted_id || i.id);
-        await load();
-        ctx.toast('Invoice deleted.');
+        const refreshed = await load({ soft: true });
+        ctx.toast(refreshed ? 'Invoice deleted.' : 'Invoice deleted. The list couldn\'t refresh — it will catch up next time this screen loads.', !refreshed);
       } catch (e) { ctx.toast(e.message, true); }
     };
   }
@@ -520,10 +574,10 @@ export function renderBilling(ctx, root) {
         try {
           const sent = await miCall('stripe-send', { id: added?.invoice?.id });
           applyInvoiceRow(sent?.invoice);
-          await load();
+          await load({ soft: true });
           ctx.toast('Bill added — Stripe invoice sent.');
         } catch (e2) {
-          await load();
+          await load({ soft: true });
           ctx.toast("Bill added, but the Stripe invoice didn't send: " + e2.message, true);
         }
       } catch (e) { ctx.toast(e.message, true); }
@@ -751,14 +805,19 @@ export function renderBilling(ctx, root) {
     // re-ticked freely, exactly like the Add Bill form's checkboxes.
     function billAllReportHtml(period) {
       if (!billAllReport || billAllReport.period !== period) return '';
-      const { results, send } = billAllReport;
+      const { results, send, refreshFailed } = billAllReport;
       const sent = results.filter(r => r.outcome === 'sent').length;
       const made = results.filter(r => r.outcome === 'draft').length;
       const lines = results.filter(r => r.outcome === 'unsent' || r.outcome === 'failed')
         .map(r => r.outcome === 'unsent'
           ? `${esc(r.name)} — bill created as a draft, but the Stripe invoice didn't send: ${esc(r.error)}`
           : `${esc(r.name)} — not billed: ${esc(r.error)}`);
-      return `<div class="billall-report"><p class="note"><strong>Bill All run:</strong> ${send ? `Sent ${sent} of ${results.length}` : `Created ${made} of ${results.length} as drafts`}.${lines.length ? '<br>' + lines.join('<br>') : ''}</p></div>`;
+      // §142: a failed post-run refresh must not read as a failed run —
+      // the report stands, with a soft note and its own retry.
+      const refreshNote = refreshFailed
+        ? `<p class="note">The list couldn't refresh just now — the bills above stand as reported.</p><div class="sheet-actions"><button class="btn small" id="v2-billall-refresh">Retry refresh</button></div>`
+        : '';
+      return `<div class="billall-report"><p class="note"><strong>Bill All run:</strong> ${send ? `Sent ${sent} of ${results.length}` : `Created ${made} of ${results.length} as drafts`}.${lines.length ? '<br>' + lines.join('<br>') : ''}</p>${refreshNote}</div>`;
     }
     function drawBillAll() {
       const baslot = slot.querySelector('#v2-billall-slot');
@@ -797,6 +856,15 @@ export function renderBilling(ctx, root) {
           if (box.checked) st.events.add(box.value); else st.events.delete(box.value);
         });
       });
+      // §142: the report's own refresh retry (shown only when the
+      // post-run backstop refresh failed softly).
+      const refreshBtn = baslot.querySelector('#v2-billall-refresh');
+      if (refreshBtn) refreshBtn.onclick = async () => {
+        refreshBtn.disabled = true;
+        const ok = await load({ soft: true });
+        if (ok) { billAllReport = null; drawBillAll(); ctx.toast('List refreshed.'); }
+        else { refreshBtn.disabled = false; ctx.toast("Still couldn't refresh — try again in a moment.", true); }
+      };
       const go = baslot.querySelector('#v2-billall-go');
       if (go) go.onclick = () => {
         const rows = [], problems = [];
@@ -877,8 +945,12 @@ export function renderBilling(ctx, root) {
         } catch (e) { results.push({ name: r.entry.name, outcome: 'failed', error: e.message }); }
       }
       billAllRunning = false;
-      await load();
-      billAllReport = { period, results, send };
+      // §142: the closing refresh is a backstop — the run's own calls
+      // already patched every row in place, so a refresh failure goes
+      // SOFT (the report survives with a retry note) instead of the
+      // hard error card that made a successful run look failed.
+      const refreshed = await load({ soft: true });
+      billAllReport = { period, results, send, refreshFailed: !refreshed };
       drawBillAll();
       const sentCount = results.filter(x => x.outcome === 'sent').length;
       const madeCount = results.filter(x => x.outcome === 'draft').length;
@@ -887,6 +959,12 @@ export function renderBilling(ctx, root) {
         ? 'Bill All: sent ' + sentCount + ' of ' + results.length + ' bills.'
         : 'Bill All: created ' + madeCount + ' of ' + results.length + ' bills as drafts.', badCount > 0);
     }
+
+    // §142: if the vendor list lands after the shell already drew
+    // without it (the split load in load()), this patches the pieces
+    // it feeds — the Add Bill picker and the roster/Bill All prefill —
+    // without disturbing the rest of the form.
+    vendorsReadyHook = () => { fillVendors(''); drawRoster(); drawBillAll(); };
 
     drawRoster();
     drawBillAll();

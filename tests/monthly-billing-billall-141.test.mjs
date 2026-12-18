@@ -81,9 +81,9 @@ test('§141 v2: the run is sequential — add-bill before stripe-send per vendor
 });
 
 test('§141 v2: the run ends refreshed in place, with a Sent X of Y report naming every failure', () => {
-  assert.ok(run.includes('await load();'), 'the run closes with the full reload — roster counts and cards refresh without a manual refresh');
-  const tail = run.slice(run.indexOf('await load();'));
-  assert.ok(tail.includes('billAllReport = { period, results, send };'), 'the report is stashed before the redraw so it survives it');
+  assert.ok(run.includes('await load({ soft: true });'), 'the run closes with the full reload — roster counts and cards refresh without a manual refresh (§142: the backstop reload is SOFT, so its failure cannot replace the run report with the hard error card)');
+  const tail = run.slice(run.indexOf('await load({ soft: true });'));
+  assert.ok(tail.includes('billAllReport = { period, results, send, refreshFailed: !refreshed };'), 'the report is stashed before the redraw so it survives it — refresh outcome included (§142)');
   assert.ok(tail.includes('drawBillAll();'), 'the panel repaints with the report');
   assert.ok(tail.includes("'Bill All: sent ' + sentCount + ' of ' + results.length + ' bills.'"), 'the toast carries the Sent X of Y count');
   const report = BILLING.slice(BILLING.indexOf('function billAllReportHtml('), BILLING.indexOf('function drawBillAll()'));
@@ -107,9 +107,9 @@ test('§141 classic: no roster exists in the classic panel, so Bill All is v2-on
   assert.ok(!CLASSIC.includes('Bill All'), 'no Bill All UI was bolted onto the classic panel');
 });
 
-test('§141: v2 cache stamp is 20261217-141', () => {
-  assert.ok(BILLING.includes('?v=20261217-141'), 'billing.js imports carry the §141 stamp');
-  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261217-141'"), 'version.js carries the §141 stamp');
+test('§141: v2 cache stamp is 20261217-142', () => {
+  assert.ok(BILLING.includes('?v=20261217-142'), 'billing.js imports carry the §141 stamp');
+  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261217-142'"), 'version.js carries the §141 stamp');
 });
 
 // ------------------------------------------------------------- behavioral
@@ -142,7 +142,7 @@ test('§141 v2: a failed or stalled load lands on an error card with Retry — n
   assert.ok(errCard.includes('load();'), 'Retry re-invokes load() — recovery rebuilds shell, roster, list and Bill All panel');
   const loadFn = BILLING.slice(BILLING.indexOf('const load = async'), BILLING.indexOf('const mutate'));
   assert.ok(loadFn.includes('try {') && loadFn.includes('catch (e)'), 'load() itself is wrapped — every caller (first load, mutate backstop, Retry) gets the error path');
-  assert.ok(loadFn.includes('showLoadError();'), 'a rejected load renders the error card');
+  assert.ok(loadFn.includes('showLoadError(lastErr);'), 'a rejected load renders the error card — §142: with the real error, not blind');
   assert.ok(loadFn.includes('vendorList()'), 'load() fetches vendors through the timed wrapper');
   assert.ok(!BILLING.includes("Monthly Billing couldn't load."), 'the old one-shot catch with no way out is gone');
 });
@@ -155,7 +155,7 @@ test('§141 v2: billing fetches carry a 20s AbortController timeout, scoped to t
   assert.ok(mi.includes("e.name === 'AbortError'"), 'an abort becomes a clear timeout error, not a raw DOMException');
   const vl = BILLING.slice(BILLING.indexOf('async function vendorList'), BILLING.indexOf('const printUrl'));
   assert.ok(vl.includes('Promise.race') && vl.includes("api('vendor-list')"), 'vendor-list races the same deadline (the shared api() helper is untouched)');
-  assert.ok(vl.includes('e.timedOut') && vl.includes('return [];'), 'a vendor-list timeout rejects into the error card; other failures keep the degrade-to-empty behavior');
+  assert.ok(vl.includes('return [];'), 'vendor-list failures degrade to empty (§142: timeouts too — vendorList never rejects; the vendor data only feeds the picker/prefill, so it can no longer kill the screen)');
 });
 
 test('§141: GoDaddy Invoice is removed from new-payment method options; GoDaddy Payments stays', () => {
