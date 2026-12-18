@@ -409,12 +409,15 @@ Setup begins as early as 8:30 AM. All vendors must be completely set up and read
 
 All vendors must remain set up until the market closes. Packing up early may result in being banned from future events.
 
+TABLES:
+All vendors must bring their own tables — the hotel no longer supplies them. Tables must be no longer than 6 feet each.
+
 ${isTrinity?`OUTSIDE VENDORS:
 Please drive to the back of the hotel and set up on the patio, beginning with the portion of the patio closest to State Road 54. Patio furniture is already in place and is very heavy, so please do your best to set up around it. Weights, tents, tables, and chairs are mandatory for all outside vendors.
 
 INSIDE VENDORS:
-We will supply your tables and chairs through the end of this year. Please use your assigned space on the attached floor plan.`:`INSIDE VENDORS:
-Please use your assigned space on the floor plan and follow any event-specific setup directions provided for the Hilton Garden Inn Suncoast.`}
+Please bring your own table(s), no longer than 6 feet each, and use your assigned space on the attached floor plan.`:`INSIDE VENDORS:
+Please bring your own table(s), no longer than 6 feet each. Please use your assigned space on the floor plan and follow any event-specific setup directions provided for the Hilton Garden Inn Suncoast.`}
 
 IMPORTANT:
 Please do not display or sell anything that you have not been approved for.
