@@ -156,6 +156,7 @@ const flushMail=async()=>{};
 const audit=async(...a)=>{globalThis.__audits.push(a);};
 const stripeConfigured=()=>false;
 const createAndSendStripeInvoiceMonthly=async()=>{throw Error('Stripe is not connected yet.');};
+const voidStripeInvoiceOnCancel=async()=>null;
 const SEASTIDE_NOTE='Trinity Crafters Market is a Seastide Co. — your invoice and card charge will show Seastide.';
 `;
   ({ default: handler } = await import('data:text/javascript;base64,' + Buffer.from(mock + source).toString('base64')));

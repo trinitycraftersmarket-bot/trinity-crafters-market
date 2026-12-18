@@ -217,6 +217,7 @@ const createAndSendStripeInvoice = async () => { throw Error('Stripe is not conn
 const createAndSendStripeInvoiceImported = async () => { throw Error('Stripe is not connected yet.'); };
 const fetchStripeInvoice = async () => null;
 const settleStripeInvoicePaid = async () => null;
+const voidStripeInvoiceOnCancel = async () => null;
 const voidStripeInvoiceForWaitlist = async () => {};
 const verifyStripeSignature = () => false;
 const SEASTIDE_NOTE = 'Trinity Crafters Market is a Seastide Co. — your invoice and card charge will show Seastide.';

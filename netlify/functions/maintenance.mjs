@@ -1,7 +1,7 @@
 import {ready,db,flushMail,queue,audit,supa} from '../../server/core.mjs';
 import {syncCalendar} from '../../server/sync.mjs';
 import {scanAllFutureWaitlists,scanWaitlist,sweepWaitlist} from '../../server/waitlist.mjs';
-import {stripeConfigured,fetchStripeInvoice,settleStripeInvoicePaid} from '../../server/stripe.mjs';
+import {stripeConfigured,fetchStripeInvoice,settleStripeInvoicePaid,voidStripeInvoiceOnCancel,ensureStripeColumns} from '../../server/stripe.mjs';
 
 const dateOnly=v=>{
  const ymd=v instanceof Date?v.toISOString().slice(0,10):(String(v??'').match(/\d{4}-\d{2}-\d{2}/)?.[0]||'');
@@ -168,7 +168,7 @@ async function handleHeldPayments(){
    const [current]=await sql`select status from market.bookings where id=${b.id}`;
    if(current?.status==='held'){
     const day=displayDate(b.date),body=`Hi ${b.name},\n\nYour Trinity Crafters Market reservation for ${day} has been automatically cancelled because payment was not received within 24 hours of the invoice being sent.\n\nThe space has now been released and may be booked by another vendor. If you would still like to attend this market, you will need to submit a new application, subject to current availability.\n\nMarket: ${b.location}\nSpace: ${b.space==='indoor'?'Indoor':'Outdoor'}\n\nTrinity Crafters Market\ntrinitycraftersmarket@gmail.com`;
-    await sql.begin(async tx=>{await tx`update market.bookings set status='cancelled',hold_until=null where id=${b.id} and status='held'`;await queue(tx,b.email,`Reservation cancelled — ${day}`,body);await audit(tx,'system','payment hold auto-cancelled',{id:b.id,held_at:heldAt.toISOString(),cancel_at:cancelAt.toISOString()});});await sql.begin(async tx=>{await tx`select pg_advisory_xact_lock(708821)`;await scanWaitlist(tx,b.event_id,{space:b.space,actor:'system'});});
+    await sql.begin(async tx=>{await tx`update market.bookings set status='cancelled',hold_until=null where id=${b.id} and status='held'`;await queue(tx,b.email,`Reservation cancelled — ${day}`,body);await audit(tx,'system','payment hold auto-cancelled',{id:b.id,held_at:heldAt.toISOString(),cancel_at:cancelAt.toISOString()});});await voidStripeInvoiceOnCancel(sql,'system',b.invoice_reference,{id:b.id,auto_cancel:true});await sql.begin(async tx=>{await tx`select pg_advisory_xact_lock(708821)`;await scanWaitlist(tx,b.event_id,{space:b.space,actor:'system'});});
    }
   }
  }
@@ -274,23 +274,29 @@ async function sweepMonthlyBillingLadder(){
    // Cancel rung — claimed by the stamp inside the transaction, so an
    // hourly re-run or a racing sweep cancels nothing twice.
    let did=false; const scans=[];
+   // §138: Stripe invoices of the bookings/attendees cancelled below,
+   // voided after the transaction commits.
+   const voidRefs=[];
+   if(hasImported)await ensureStripeColumns(sql);
    await sql.begin(async tx=>{
     await tx`select pg_advisory_xact_lock(708821)`;
     const claimed=await tx`update market.vendor_invoices set monthly_bookings_cancelled_at=now() where id=${vi.id} and monthly_bookings_cancelled_at is null and status not in ('paid','cancelled') returning id`;
     if(!claimed.length)return;
     did=true;
     if(hasBookings){
-     const books=await tx`select b.id,b.event_id,b.space from market.bookings b join market.events e on e.id=b.event_id where b.application_id in (select id from market.applications where lower(email)=lower(${vi.vendor_email})) and to_char(e.date,'YYYY-MM')=${period} and b.status in ('approved','held')`;
+     const books=await tx`select b.id,b.event_id,b.space,b.invoice_reference from market.bookings b join market.events e on e.id=b.event_id where b.application_id in (select id from market.applications where lower(email)=lower(${vi.vendor_email})) and to_char(e.date,'YYYY-MM')=${period} and b.status in ('approved','held')`;
      for(const b of books){
       await tx`update market.bookings set status='cancelled',hold_until=null where id=${b.id}`;
+      voidRefs.push({id:b.id,invoice:b.invoice_reference});
       await audit(tx,'system','monthly billing bookings auto-cancelled',{id:b.id,invoice_id:vi.id,period});
       if(!scans.some(s=>s.event===b.event_id))scans.push({event:b.event_id,space:b.space});
      }
     }
     if(hasImported){
-     const atts=await tx`select i.id from market.imported_attendees i join market.events e on e.id=i.event_id where lower(trim(both ' ,' from i.email))=lower(${vi.vendor_email}) and to_char(e.date,'YYYY-MM')=${period} and not coalesce(i.cancelled,false)`;
+     const atts=await tx`select i.id,i.stripe_invoice_id from market.imported_attendees i join market.events e on e.id=i.event_id where lower(trim(both ' ,' from i.email))=lower(${vi.vendor_email}) and to_char(e.date,'YYYY-MM')=${period} and not coalesce(i.cancelled,false)`;
      for(const a of atts){
       await tx`update market.imported_attendees set cancelled=true where id=${a.id}`;
+      voidRefs.push({id:a.id,invoice:a.stripe_invoice_id,imported:true});
       if(hasCatRes)await tx`delete from market.imported_category_reservations where imported_attendee_id=${a.id}`;
       await audit(tx,'system','monthly billing bookings auto-cancelled',{id:a.id,invoice_id:vi.id,period,imported:true});
      }
@@ -299,6 +305,7 @@ async function sweepMonthlyBillingLadder(){
     await queue(tx,vi.vendor_email,`Your Trinity Crafters Market bookings for ${month} were cancelled`,body);
     await audit(tx,'system','monthly billing cancellation sent',{invoice_id:vi.id,period});
    });
+   if(did)for(const r of voidRefs)await voidStripeInvoiceOnCancel(sql,'system',r.invoice,{id:r.id,...(r.imported?{imported:true}:{}),monthly_invoice_id:vi.id,auto_cancel:true});
    if(did)for(const s of scans)await sql.begin(async tx=>{await tx`select pg_advisory_xact_lock(708821)`;await scanWaitlist(tx,s.event,{space:s.space,actor:'system'});});
    continue;
   }

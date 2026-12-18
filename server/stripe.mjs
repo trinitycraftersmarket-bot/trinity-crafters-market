@@ -144,19 +144,64 @@ export async function createAndSendStripeInvoiceMonthly(sql,u,monthlyInvoiceId){
  return invoice;
 }
 
-// Wait-list move: void (or delete, while still a draft) the linked
-// Stripe invoice — the Stripe twin of cancelPayPalInvoiceForWaitlist.
-// Only in_… ids are Stripe's; anything else is a manual reference and
-// is left alone ({handled:false}).
+// Void (or delete, while still a draft) a linked Stripe invoice. Only
+// in_… ids are Stripe's; anything else is a manual reference and is
+// left alone by the callers below. The core reports the invoice's
+// resulting status — 'paid' included — and each caller decides what a
+// paid invoice means for it.
+async function voidStripeInvoiceCore(invoiceId){
+ const inv=await stripeRequest('/v1/invoices/'+encodeURIComponent(invoiceId));
+ if(inv.status==='paid')return 'paid';
+ if(inv.status==='void'||inv.status==='uncollectible')return inv.status;
+ if(inv.status==='draft'){await stripeRequest('/v1/invoices/'+encodeURIComponent(invoiceId),{method:'DELETE'});return 'deleted';}
+ await stripeRequest('/v1/invoices/'+encodeURIComponent(invoiceId)+'/void',{method:'POST',form:{}});
+ return 'void';
+}
+
+// Wait-list move: voiding is a PRECONDITION of the move (the Stripe
+// twin of cancelPayPalInvoiceForWaitlist) — an unvoidable invoice
+// (already paid, or Stripe not connected) blocks the move with a
+// thrown error, exactly as before §138.
 export async function voidStripeInvoiceForWaitlist(invoiceId){
  if(!invoiceId||!/^in_/i.test(String(invoiceId)))return {handled:false};
  if(!stripeConfigured())throw Error('The linked Stripe invoice cannot be voided because Stripe is not connected. Vendor was not moved to the wait-list.');
- const inv=await stripeRequest('/v1/invoices/'+encodeURIComponent(invoiceId));
- if(inv.status==='paid')throw Error('The linked Stripe invoice is already paid. Check the payment before moving this vendor to the wait-list.');
- if(inv.status==='void'||inv.status==='uncollectible')return {handled:true,status:inv.status};
- if(inv.status==='draft'){await stripeRequest('/v1/invoices/'+encodeURIComponent(invoiceId),{method:'DELETE'});return {handled:true,status:'deleted'};}
- await stripeRequest('/v1/invoices/'+encodeURIComponent(invoiceId)+'/void',{method:'POST',form:{}});
- return {handled:true,status:'void'};
+ const status=await voidStripeInvoiceCore(invoiceId);
+ if(status==='paid')throw Error('The linked Stripe invoice is already paid. Check the payment before moving this vendor to the wait-list.');
+ return {handled:true,status};
+}
+
+// Cancellation (§138, Scott, Dec 17, 2026: "void the Stripe invoice on
+// any cancellation"): voiding must NEVER block the cancellation — a
+// paid invoice can't be voided, and a Stripe outage can't be allowed
+// to strand a booking — so this reports the outcome instead of
+// throwing. {handled:false, skipped:'paid'} means the money already
+// moved and any refund is Scott's manual call in Stripe.
+export async function voidStripeInvoice(invoiceId){
+ if(!invoiceId||!/^in_/i.test(String(invoiceId)))return {handled:false};
+ if(!stripeConfigured())return {handled:false,skipped:'not-configured'};
+ const status=await voidStripeInvoiceCore(invoiceId);
+ if(status==='paid')return {handled:false,skipped:'paid',status};
+ return {handled:true,status};
+}
+
+// Void-on-cancel with the audit trail: a successful void, an
+// already-paid skip and a failure each land in market.audit, and no
+// outcome — including a failed audit write — can throw back into the
+// cancellation itself.
+export async function voidStripeInvoiceOnCancel(sql,actor,invoiceId,detail={}){
+ if(!invoiceId||!/^in_/i.test(String(invoiceId)))return null;
+ let result;
+ try{result=await voidStripeInvoice(invoiceId);}
+ catch(e){
+  try{await audit(sql,actor,'stripe invoice void failed',{...detail,stripe_invoice_id:invoiceId,error:String(e.message||e).slice(0,500)});}catch{}
+  return null;
+ }
+ try{
+  if(result?.handled)await audit(sql,actor,'stripe invoice voided on cancel',{...detail,stripe_invoice_id:invoiceId,status:result.status});
+  else if(result?.skipped==='paid')await audit(sql,actor,'stripe invoice void skipped',{...detail,stripe_invoice_id:invoiceId,status:'paid',reason:'already paid'});
+  else if(result?.skipped==='not-configured')await audit(sql,actor,'stripe invoice void failed',{...detail,stripe_invoice_id:invoiceId,error:'Stripe is not connected.'});
+ }catch{}
+ return result;
 }
 
 export async function stripeInvoiceStatus(invoiceId){
@@ -197,8 +242,12 @@ export async function settleStripeInvoicePaid(sql,actor,invoice,auditAction='str
   return {kind:'booking',id:b.id};
  }
  await ensureStripeColumns(sql);
- const [i]=await sql`select id,payment_status from market.imported_attendees where stripe_invoice_id=${invoice.id}`;
+ const [i]=await sql`select id,payment_status,cancelled from market.imported_attendees where stripe_invoice_id=${invoice.id}`;
  if(i){
+  // §138 belt-and-braces: a cancelled imported record (e.g. a manual
+  // booking) never flips back to paid, even if its invoice somehow
+  // still got paid — void-on-cancel is the primary guard.
+  if(i.cancelled)return {kind:'imported',id:i.id,already:true,cancelled:true};
   if(i.payment_status==='paid')return {kind:'imported',id:i.id,already:true};
   await sql.begin(async tx=>{await tx`update market.imported_attendees set payment_status='paid',payment_method='Stripe',payment_reference=${invoice.id},paid_at=coalesce(paid_at,now()),payment_recorded_at=now(),payment_recorded_by=${(actor&&actor.email)||'stripe'} where id=${i.id}`;await audit(tx,actor,auditAction,{id:i.id,invoice_id:invoice.id,imported:true});});
   return {kind:'imported',id:i.id};

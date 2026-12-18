@@ -175,6 +175,8 @@ const sweepWaitlist=async()=>{};
 const stripeConfigured=()=>false;
 const fetchStripeInvoice=async()=>null;
 const settleStripeInvoicePaid=async()=>null;
+const voidStripeInvoiceOnCancel=async()=>null;
+const ensureStripeColumns=async()=>{};
 `;
   return (await import('data:text/javascript;base64,' + Buffer.from(mock + source).toString('base64'))).default;
 }
@@ -192,7 +194,7 @@ async function freshSweepDb() {
     create table market.events(id uuid primary key, location_id uuid not null, date date not null, start_time time, end_time time);
     create table market.applications(id uuid primary key, name text, business text, email text, regular_vendor boolean not null default false, monthly_billing_active boolean not null default false, payment_reminder_exempt boolean not null default false);
     create table market.bookings(id uuid primary key, application_id uuid, event_id uuid, status text, invoice_reference text, hold_until timestamptz, price integer, space text, checked_in boolean not null default false, payment_reference text, payment_method text, paid_at timestamptz, decision_reason text, waitlist_offered_at timestamptz);
-    create table market.imported_attendees(id uuid primary key, event_id uuid, name text, business text, email text, space text, cancelled boolean not null default false, attendance_state text, created_at timestamptz not null default now());
+    create table market.imported_attendees(id uuid primary key, event_id uuid, name text, business text, email text, space text, cancelled boolean not null default false, attendance_state text, stripe_invoice_id text, created_at timestamptz not null default now());
     create table market.imported_category_reservations(id uuid primary key default gen_random_uuid(), imported_attendee_id uuid);
     create table market.vendor_profiles(id uuid primary key default gen_random_uuid(), email text, monthly_billing_active boolean not null default false, payment_reminder_exempt boolean not null default false);
     create table market.vendor_invoices(id uuid primary key, vendor_id uuid, vendor_email text, vendor_name text, business text, billing_period text, amount integer not null default 0, discount integer not null default 0, late_fee integer not null default 0, late_fee_applied_at timestamptz, items jsonb, due_date date, status text not null default 'draft', payment_method text, payment_reference text, payment_comment text, cancel_reason text, cancelled_at timestamptz, paid_at timestamptz, sent_at timestamptz, due_email_sent_at timestamptz, promised_pay_date date, late_fee_waived_at timestamptz, monthly_bookings_cancelled_at timestamptz, created_at timestamptz not null default now(), updated_at timestamptz not null default now());

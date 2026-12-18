@@ -167,6 +167,8 @@ const sweepWaitlist=async()=>{};
 const stripeConfigured=()=>false;
 const fetchStripeInvoice=async()=>null;
 const settleStripeInvoicePaid=async()=>null;
+const voidStripeInvoiceOnCancel=async()=>null;
+const ensureStripeColumns=async()=>{};
 `;
   return (await import('data:text/javascript;base64,' + Buffer.from(mock + source).toString('base64'))).default;
 }
