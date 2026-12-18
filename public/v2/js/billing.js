@@ -2,7 +2,7 @@
 // edit charges, send Stripe invoices, print and email. Native v2
 // port of the classic Monthly Billing panel (organizer-tools): same
 // monthly-invoices function, same actions (list / add-bill / update /
-// cancel / edit-item / delete-item / email / stripe-send / print), same due math
+// cancel / delete / edit-item / delete-item / email / stripe-send / print), same due math
 // (amount − discount + late fee; cancelled invoices are due $0). The
 // classic filters only show/hide invoice cards — here they re-render
 // just the list, so the Add Bill form is never disturbed.
@@ -10,8 +10,8 @@
 // email-receipt against the shared vendor_payments ledger. Due is the
 // BALANCE (total − paid_total, which the list attaches per invoice); a
 // partially covered invoice carries the stored status 'partial'.
-import { api, esc, getToken, nice } from './api.js?v=20261217-139';
-import { monthlyRoster, rosterPrefill, cleanEmail } from './roster.js?v=20261217-139';
+import { api, esc, getToken, nice } from './api.js?v=20261217-140';
+import { monthlyRoster, rosterPrefill, cleanEmail } from './roster.js?v=20261217-140';
 
 const usd = n => '$' + (Number(n || 0) / 100).toFixed(2);
 const DISCOUNT_REASONS = ['Barter', 'Free day', 'Credit applied', 'Rate adjustment', 'Tumbler credit', 'Other'];
@@ -67,6 +67,16 @@ export function renderBilling(ctx, root) {
     if (ix >= 0) invoices[ix] = { ...invoices[ix], ...row };
     else invoices.unshift(row);
     drafts.delete(String(row.id));
+    drawList();
+  };
+  // §140: the hard delete of a cancelled invoice returns no row to
+  // patch — the card is removed from the local list and re-rendered at
+  // once (the same in-place pattern; load() stays the backstop and
+  // redraws the roster count too).
+  const removeInvoiceRow = id => {
+    if (!id) return;
+    invoices = invoices.filter(x => String(x.id) !== String(id));
+    drafts.delete(String(id));
     drawList();
   };
   const load = async () => {
@@ -155,6 +165,7 @@ export function renderBilling(ctx, root) {
         <button class="btn small" data-bill-act="print">Print</button>
         <button class="btn small" data-bill-act="email">Email</button>
         ${i.status !== 'paid' && i.status !== 'cancelled' ? '<button class="btn small ghost" data-bill-act="cancel">Cancel Invoice</button>' : ''}
+        ${i.status === 'cancelled' ? '<button class="btn small danger" data-bill-act="delete">Delete invoice</button>' : ''}
       </div>
     </article>`;
   }
@@ -321,6 +332,27 @@ export function renderBilling(ctx, root) {
       mutate(() => miCall('cancel', { id: i.id, reason }), 'Invoice cancelled.');
     };
   }
+  // §140 (Scott: "just totally delete both cxl invoices and I will
+  // redo it"): cancelled invoices can be deleted outright — permanent,
+  // so the confirm sheet says so plainly. The server refuses anything
+  // that isn't cancelled or carries recorded payments, and voids a
+  // still-linked Stripe invoice first.
+  function deleteSheet(i) {
+    ctx.openSheet(`
+      <h3 class="sheet-title">Delete this invoice?</h3>
+      <p><strong>${esc(i.business || i.vendor_name || 'Vendor')}</strong> · ${esc(i.billing_period || '')} · ${usd(i.amount)}</p>
+      <p class="note">This permanently deletes the cancelled invoice for ${esc(i.business || i.vendor_name || 'this vendor')} (${esc(i.billing_period || '')}). It cannot be undone, and the vendor can simply be billed again for that month afterwards. Only cancelled invoices can be deleted.</p>
+      <div class="sheet-actions"><button class="btn" data-sheet-close>Keep invoice</button><button class="btn danger" id="v2-bill-delete-go">Delete invoice</button></div>`);
+    ctx.sheetEl.querySelector('#v2-bill-delete-go').onclick = async () => {
+      ctx.closeSheet();
+      try {
+        const r = await miCall('delete', { id: i.id });
+        removeInvoiceRow(r?.deleted_id || i.id);
+        await load();
+        ctx.toast('Invoice deleted.');
+      } catch (e) { ctx.toast(e.message, true); }
+    };
+  }
   // §49 — record a (partial) payment against the invoice balance. The
   // amount prefills with the full balance; Scott edits it down to what
   // the vendor actually handed over (Ken's $45-at-a-time flow).
@@ -355,6 +387,51 @@ export function renderBilling(ctx, root) {
     ctx.sheetEl.querySelector('#v2-bill-stripe-go').onclick = () => {
       ctx.closeSheet();
       mutate(() => miCall('stripe-send', { id: i.id }), 'Stripe invoice sent.');
+    };
+  }
+
+  // §140 (Scott approved the design Dec 17, 2026: "Yup that works"):
+  // Add Bill confirms first — Add & Send emails the Stripe invoice
+  // right away (add-bill, then stripe-send, then the returned row is
+  // painted so the card appears already sent with status emailed);
+  // Save as draft is the old add-bill-only behavior. If the send step
+  // fails after the bill was added, the bill is NOT lost: the error
+  // toast says so and the card stays a draft with its Send button.
+  // With Stripe off, the sheet offers just Add Bill (a draft) — never
+  // a dead end. The roster prefill flows into this same submit
+  // handler, so it inherits the flow untouched.
+  function addBillSheet(payload, info) {
+    const send = stripeOn();
+    ctx.openSheet(`
+      <h3 class="sheet-title">${send ? 'Add bill & send the invoice?' : 'Add this bill?'}</h3>
+      <p><strong>${esc(info.business || info.vendorLabel || 'Vendor')}</strong> · ${esc(info.periodLabel)}</p>
+      <p class="note">Amount: <strong>${esc(info.amountText)}</strong>${info.dates.length ? '<br>Covers: ' + info.dates.map(d => esc(d)).join('<br>') : ''}</p>
+      ${send
+        ? '<p class="note">Add & Send emails the vendor a Stripe invoice now. Trinity Crafters Market is a Seastide Co. — the invoice and card charge will show Seastide.</p>'
+        : '<p class="note">Stripe is not connected yet, so this bill will be saved as a draft — you can send it once Stripe is connected.</p>'}
+      <div class="sheet-actions"><button class="btn" data-sheet-close>Cancel</button>${send ? '<button class="btn" id="v2-bill-add-draft">Save as draft</button>' : ''}<button class="btn primary" id="v2-bill-add-go">${send ? 'Add & Send' : 'Add Bill'}</button></div>`);
+    if (send) ctx.sheetEl.querySelector('#v2-bill-add-draft').onclick = () => {
+      ctx.closeSheet();
+      selectedEvents.clear();
+      mutate(() => miCall('add-bill', payload), 'Bill added. You can print or email the invoice.');
+    };
+    ctx.sheetEl.querySelector('#v2-bill-add-go').onclick = async () => {
+      ctx.closeSheet();
+      selectedEvents.clear();
+      if (!send) { mutate(() => miCall('add-bill', payload), 'Bill added. You can print or email the invoice.'); return; }
+      try {
+        const added = await miCall('add-bill', payload);
+        applyInvoiceRow(added?.invoice);
+        try {
+          const sent = await miCall('stripe-send', { id: added?.invoice?.id });
+          applyInvoiceRow(sent?.invoice);
+          await load();
+          ctx.toast('Bill added — Stripe invoice sent.');
+        } catch (e2) {
+          await load();
+          ctx.toast("Bill added, but the Stripe invoice didn't send: " + e2.message, true);
+        }
+      } catch (e) { ctx.toast(e.message, true); }
     };
   }
 
@@ -406,6 +483,7 @@ export function renderBilling(ctx, root) {
         else if (act === 'print') window.open(printUrl(inv.id), '_blank');
         else if (act === 'email') mutate(() => miCall('email', { id: inv.id }), 'Invoice emailed to ' + (inv.vendor_email || 'the vendor') + '.');
         else if (act === 'cancel') cancelSheet(inv);
+        else if (act === 'delete') deleteSheet(inv);
       });
       card.querySelectorAll('[data-pay-receipt]').forEach(btn => btn.onclick = () => {
         const pay = (inv.payments || []).find(x => String(x.id) === String(btn.dataset.payReceipt));
@@ -483,8 +561,17 @@ export function renderBilling(ctx, root) {
         due_date: slot.querySelector('#v2-bill-due').value,
         event_ids: [...selectedEvents]
       };
-      selectedEvents.clear();
-      mutate(() => miCall('add-bill', payload), 'Bill added. You can print or email the invoice.');
+      // §140: the submit opens the confirm sheet (Add & Send / Save
+      // as draft); the checked dates stay checked until a choice is
+      // made, so backing out of the sheet loses nothing.
+      const chosen = events.filter(ev => selectedEvents.has(String(ev.id)));
+      addBillSheet(payload, {
+        vendorLabel: sel?.textContent || '',
+        business: sel?.dataset.business || '',
+        amountText: usd(Math.round(Number(payload.amount || 0) * 100)),
+        periodLabel: payload.billing_period ? monthLabel(payload.billing_period) : 'Current month',
+        dates: chosen.map(ev => nice(ev.date) + ' — ' + (ev.location || ''))
+      });
     };
 
     // §48 — Monthly billing roster: every regular vendor (the flag set
