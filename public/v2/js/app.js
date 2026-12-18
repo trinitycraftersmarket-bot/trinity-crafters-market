@@ -17,39 +17,39 @@
 // UI's 27 buttons injected by 8 files are the anti-pattern this replaces
 // (audit §2, §3). Every data screen re-fetches its payload on entry and
 // after every mutation: the server is the only source of truth (§1 rule 1).
-import { api, fn, me, getConfig, sendSignInCode, verifySignInCode, getToken, signOut, refreshSession, isPersistentSession, getRefreshToken, tokenExpiresAt, esc, niceShort, marketName, todayKey } from './api.js?v=20261217-140';
-import { VERSION, STAGE } from './version.js?v=20261217-140';
-import { renderHome } from './home.js?v=20261217-140';
-import { renderEventDay } from './eventday.js?v=20261217-140';
-import { renderAttendees } from './attendees.js?v=20261217-140';
-import { renderApplications } from './applications.js?v=20261217-140';
-import { renderWaitlist } from './waitlist.js?v=20261217-140';
-import { renderMoves } from './moves.js?v=20261217-140';
-import { renderVendors } from './vendors.js?v=20261217-140';
-import { renderPayments } from './payments.js?v=20261217-140';
-import { renderInvoices } from './invoices.js?v=20261217-140';
-import { renderFloorEditor } from './flooredit.js?v=20261217-140';
-import { renderDates, renderCategories, renderManagers, renderConnections, renderSurveys, renderArchive, renderTools } from './setup.js?v=20261217-140';
-import { renderComms } from './comms.js?v=20261217-140';
-import { renderFlyer } from './flyer.js?v=20261217-140';
-import { renderThreads } from './threads.js?v=20261217-140';
-import { renderChatAdmin, renderChatVendor } from './chat.js?v=20261217-140';
-import { renderSocial } from './social.js?v=20261217-140';
-import { renderRsvps } from './rsvps.js?v=20261217-140';
-import { renderVendorHome, renderVendorBookings, renderVendorApply, renderVendorProfile } from './vendor.js?v=20261217-140';
-import { renderManagerHome, renderManagerEventDay, renderManagerApplications, renderManagerFloor, managerSections, managerCan } from './manager.js?v=20261217-140';
-import { renderManualBooking } from './manualbooking.js?v=20261217-140';
-import { renderCancelled } from './cancelled.js?v=20261217-140';
-import { renderBanned } from './banned.js?v=20261217-140';
-import { renderRegistered } from './registered.js?v=20261217-140';
-import { renderFoodTrucks } from './foodtrucks.js?v=20261217-140';
-import { renderFoodTruckApply } from './trucksapply.js?v=20261217-140';
-import { renderShopperRsvp } from './shopper.js?v=20261217-140';
-import { renderCheckin } from './checkin.js?v=20261217-140';
-import { renderAppRecovery } from './apprecovery.js?v=20261217-140';
-import { renderBilling } from './billing.js?v=20261217-140';
-import { renderExpenses } from './expenses.js?v=20261217-140';
-import { renderReports } from './reports.js?v=20261217-140';
+import { api, fn, me, getConfig, sendSignInCode, verifySignInCode, getToken, signOut, refreshSession, isPersistentSession, getRefreshToken, tokenExpiresAt, esc, niceShort, marketName, todayKey } from './api.js?v=20261217-141';
+import { VERSION, STAGE } from './version.js?v=20261217-141';
+import { renderHome } from './home.js?v=20261217-141';
+import { renderEventDay } from './eventday.js?v=20261217-141';
+import { renderAttendees } from './attendees.js?v=20261217-141';
+import { renderApplications } from './applications.js?v=20261217-141';
+import { renderWaitlist } from './waitlist.js?v=20261217-141';
+import { renderMoves } from './moves.js?v=20261217-141';
+import { renderVendors } from './vendors.js?v=20261217-141';
+import { renderPayments } from './payments.js?v=20261217-141';
+import { renderInvoices } from './invoices.js?v=20261217-141';
+import { renderFloorEditor } from './flooredit.js?v=20261217-141';
+import { renderDates, renderCategories, renderManagers, renderConnections, renderSurveys, renderArchive, renderTools } from './setup.js?v=20261217-141';
+import { renderComms } from './comms.js?v=20261217-141';
+import { renderFlyer } from './flyer.js?v=20261217-141';
+import { renderThreads } from './threads.js?v=20261217-141';
+import { renderChatAdmin, renderChatVendor } from './chat.js?v=20261217-141';
+import { renderSocial } from './social.js?v=20261217-141';
+import { renderRsvps } from './rsvps.js?v=20261217-141';
+import { renderVendorHome, renderVendorBookings, renderVendorApply, renderVendorProfile } from './vendor.js?v=20261217-141';
+import { renderManagerHome, renderManagerEventDay, renderManagerApplications, renderManagerFloor, managerSections, managerCan } from './manager.js?v=20261217-141';
+import { renderManualBooking } from './manualbooking.js?v=20261217-141';
+import { renderCancelled } from './cancelled.js?v=20261217-141';
+import { renderBanned } from './banned.js?v=20261217-141';
+import { renderRegistered } from './registered.js?v=20261217-141';
+import { renderFoodTrucks } from './foodtrucks.js?v=20261217-141';
+import { renderFoodTruckApply } from './trucksapply.js?v=20261217-141';
+import { renderShopperRsvp } from './shopper.js?v=20261217-141';
+import { renderCheckin } from './checkin.js?v=20261217-141';
+import { renderAppRecovery } from './apprecovery.js?v=20261217-141';
+import { renderBilling } from './billing.js?v=20261217-141';
+import { renderExpenses } from './expenses.js?v=20261217-141';
+import { renderReports } from './reports.js?v=20261217-141';
 
 // The five groups and every section in them (audit §3.1 — every legacy
 // button mapped). `live` sections render real screens in this stage.

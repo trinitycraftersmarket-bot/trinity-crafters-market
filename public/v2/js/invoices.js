@@ -14,8 +14,8 @@
 // imported rows, monthly-invoices record-payment for monthly rows).
 // Cancelled monthly invoices no longer appear here at all (money.js:
 // they are due $0, not receivables).
-import { api, esc, getToken, money, nice, niceShort, marketName } from './api.js?v=20261217-140';
-import { invoiceRows, invoiceStats, isOverdue, isDueSoon, overdueDays } from './money.js?v=20261217-140';
+import { api, esc, getToken, money, nice, niceShort, marketName } from './api.js?v=20261217-141';
+import { invoiceRows, invoiceStats, isOverdue, isDueSoon, overdueDays } from './money.js?v=20261217-141';
 
 let view = { q: '', status: '', eventId: '' };
 
@@ -135,7 +135,7 @@ export function renderInvoices(ctx, root) {
       <p><strong>${esc(x.business || x.vendor_name || 'Vendor')}</strong> · ${esc(x.billing_period || '')} · Balance due: ${money(x.amount)}</p>
       <form id="v2-inv-mi-pay-form">
         <label class="sheet-field">Amount ($)<input name="amount" type="number" min="0.01" step="0.01" value="${(x.amount / 100).toFixed(2)}" required></label>
-        <label class="sheet-field">Payment method<select name="payment_method"><option>Cash</option><option>Credit Card</option><option>Stripe</option><option>GoDaddy Payments</option><option>GoDaddy Invoice</option><option>PayPal</option><option>Check</option><option>Other</option></select></label>
+        <label class="sheet-field">Payment method<select name="payment_method"><option>Cash</option><option>Credit Card</option><option>Stripe</option><option>GoDaddy Payments</option><option>PayPal</option><option>Check</option><option>Other</option></select></label>
         <label class="sheet-field">Date paid<input name="paid_at" type="date" value="${todayET()}" required></label>
         <label class="sheet-field">Comment<input name="comment" placeholder="Optional note (e.g. paid at the market)"></label>
         <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Cancel</button><button class="btn primary">Record payment</button></div>

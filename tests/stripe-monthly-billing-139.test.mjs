@@ -74,9 +74,10 @@ test('v2 billing.js: Stripe status line + send/resend replace the GoDaddy sent t
     assert.ok(b.includes(s), `billing.js must include ${s}`);
   for (const s of ['Mark GoDaddy Invoice Sent', 'godaddySheet', "'godaddy-sent'", '<strong>GoDaddy invoice:</strong>'])
     assert.ok(!b.includes(s), `billing.js must not include ${s}`);
-  // The manual payment-method dropdowns are NOT invoicing — untouched.
+  // The manual payment-method dropdowns are NOT invoicing — untouched
+  // in §139. (§141 later removed 'GoDaddy Invoice' from them as a
+  // new-payment option; the stored-value fallback is pinned there.)
   assert.ok(b.includes("'GoDaddy Payments'"), 'record-payment method list keeps GoDaddy Payments');
-  assert.ok(b.includes("['Cash', 'Credit Card', 'GoDaddy Invoice']"), 'card payment-method select keeps GoDaddy Invoice');
 });
 
 test('v2 billing.js: status changes re-render in place (returned row patched, load sequenced)', () => {
@@ -95,7 +96,7 @@ test('classic Monthly Billing panel gets the same Stripe treatment', () => {
     assert.ok(c.includes(s), `organizer-tools.js must include ${s}`);
   for (const s of ['Mark GoDaddy Invoice Sent', 'data-godaddy-sent', 'action=godaddy-sent', '<strong>GoDaddy invoice:</strong>'])
     assert.ok(!c.includes(s), `organizer-tools.js must not include ${s}`);
-  assert.ok(c.includes("'GoDaddy Invoice'"), 'the classic payment-method dropdown keeps GoDaddy Invoice');
+  assert.ok(c.includes('i.payment_method'), 'the classic payment-method dropdown still renders the stored method (its §141 stored-value fallback is pinned in the §141 file)');
   const f = read('netlify/functions/organizer-tools.mjs');
   assert.ok(f.includes('integrations:{stripe:!!process.env.STRIPE_SECRET_KEY}'),
     'the classic dashboard payload carries the integrations.stripe flag');
@@ -182,8 +183,8 @@ test('monthly send + resend (fetch stubbed): first send stores the id, resend vo
   }
 });
 
-test('v2 cache stamp is 20261217-140 across the billing screen imports', () => {
+test('v2 cache stamp is 20261217-141 across the billing screen imports', () => {
   const b = read('public/v2/js/billing.js');
-  assert.ok(b.includes('?v=20261217-140'), 'billing.js imports carry the current stamp (§139 set 20261217-139; §140 bumped it)');
+  assert.ok(b.includes('?v=20261217-141'), 'billing.js imports carry the current stamp (§139 set 20261217-139; §140 bumped it)');
   assert.ok(!b.includes('20261217-137'), 'no stale §137 stamp remains in billing.js');
 });

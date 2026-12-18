@@ -123,9 +123,9 @@ test('§140 classic: same delete button and add → confirm → send flow, class
   assert.ok(addIx >= 0 && sendIx > addIx, 'classic add-bill precedes its stripe-send');
 });
 
-test('§140: v2 cache stamp is 20261217-140', () => {
-  assert.ok(BILLING.includes('?v=20261217-140'), 'billing.js imports carry the §140 stamp');
-  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261217-140'"), 'version.js carries the §140 stamp');
+test('§140: v2 cache stamp is 20261217-141', () => {
+  assert.ok(BILLING.includes('?v=20261217-141'), 'billing.js imports carry the §140 stamp');
+  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261217-141'"), 'version.js carries the §140 stamp');
 });
 
 // ------------------------------------------------- behavioral harness

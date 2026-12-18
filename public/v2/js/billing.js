@@ -10,26 +10,61 @@
 // email-receipt against the shared vendor_payments ledger. Due is the
 // BALANCE (total − paid_total, which the list attaches per invoice); a
 // partially covered invoice carries the stored status 'partial'.
-import { api, esc, getToken, nice } from './api.js?v=20261217-140';
-import { monthlyRoster, rosterPrefill, cleanEmail } from './roster.js?v=20261217-140';
+import { api, esc, getToken, nice } from './api.js?v=20261217-141';
+import { monthlyRoster, rosterPrefill, cleanEmail } from './roster.js?v=20261217-141';
 
 const usd = n => '$' + (Number(n || 0) / 100).toFixed(2);
 const DISCOUNT_REASONS = ['Barter', 'Free day', 'Credit applied', 'Rate adjustment', 'Tumbler credit', 'Other'];
 const monthLabel = m => new Date(m + '-01T12:00:00').toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
 const dueOf = i => i.status === 'cancelled' ? 0 : Math.max(0, Number(i.amount || 0) - Number(i.discount || 0) + Number(i.late_fee || 0) - Number(i.paid_total || 0));
-const PAY_METHODS = ['Cash', 'Credit Card', 'Stripe', 'GoDaddy Payments', 'GoDaddy Invoice', 'PayPal', 'Check', 'Other'];
+// §141: 'GoDaddy Invoice' is gone from the new-payment methods —
+// GoDaddy invoicing was retired in §137. 'GoDaddy Payments' (the
+// in-person terminal) stays. Historical payments recorded as
+// 'GoDaddy Invoice' still render as text in the payments list.
+const PAY_METHODS = ['Cash', 'Credit Card', 'Stripe', 'GoDaddy Payments', 'PayPal', 'Check', 'Other'];
 
 // Transport for the monthly-invoices function, exactly the classic calls:
 // GET (no action) lists; POSTs carry ?action= with a JSON body.
+// §141: every fetch on this screen carries a 20-second timeout — a
+// stalled request must fail into load()'s error card, never spin on
+// "Loading invoices…" forever (Scott's phone, Dec 17, 2026, while the
+// server was verified healthy). Scoped to this screen's own
+// transport: miCall aborts via AbortController; the shared api()
+// helper takes no signal, so vendor-list races the same deadline —
+// a timeout rejects into the error card, while any other failure
+// keeps the old degrade-to-empty behavior.
+const FETCH_TIMEOUT_MS = 20000;
+const timeoutError = () => { const e = Error('That took too long — check your connection and try again.'); e.timedOut = true; return e; };
 async function miCall(action, body) {
-  const r = await fetch('/.netlify/functions/monthly-invoices' + (action ? '?action=' + encodeURIComponent(action) : ''), {
-    method: body === undefined ? 'GET' : 'POST',
-    headers: { Authorization: 'Bearer ' + getToken(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
-    body: body === undefined ? undefined : JSON.stringify(body)
-  });
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS);
+  let r;
+  try {
+    r = await fetch('/.netlify/functions/monthly-invoices' + (action ? '?action=' + encodeURIComponent(action) : ''), {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { Authorization: 'Bearer ' + getToken(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: ctl.signal
+    });
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw timeoutError();
+    throw e;
+  } finally { clearTimeout(timer); }
   const v = await r.json().catch(() => ({}));
   if (!r.ok) throw Error(v.error || 'Invoice request failed.');
   return v;
+}
+async function vendorList() {
+  let timer;
+  try {
+    return await Promise.race([
+      api('vendor-list'),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(timeoutError()), FETCH_TIMEOUT_MS); })
+    ]);
+  } catch (e) {
+    if (e && e.timedOut) throw e;
+    return [];
+  } finally { clearTimeout(timer); }
 }
 const printUrl = id => '/.netlify/functions/monthly-invoices?action=print&id=' + encodeURIComponent(id) + '&token=' + encodeURIComponent(id);
 
@@ -79,21 +114,37 @@ export function renderBilling(ctx, root) {
     drafts.delete(String(id));
     drawList();
   };
+  // §141: a failed or stalled load lands on this error card with a
+  // Retry button — never on the "Loading invoices…" placeholder
+  // forever. Retry re-runs load(), which on success rebuilds the
+  // whole screen (shell, roster, list and the Bill All panel).
+  const showLoadError = () => {
+    slot.innerHTML = `<div class="card empty-card"><p><strong>Invoices couldn't load</strong> — check your connection and try again.</p><div class="sheet-actions"><button class="btn primary" id="v2-bill-retry">Retry</button></div></div>`;
+    slot.querySelector('#v2-bill-retry').onclick = () => {
+      slot.innerHTML = '<div class="card empty-card">Loading invoices…</div>';
+      load();
+    };
+  };
   const load = async () => {
     const seq = ++loadSeq;
-    const [inv, vend] = await Promise.all([
-      miCall(null),
-      api('vendor-list').catch(() => [])
-    ]);
-    if (seq !== loadSeq) return; // a newer load already won
-    invoices = inv.invoices || [];
-    vendors = vend || [];
-    drafts.clear();
-    if (view.month === null) {
-      const periods = [...new Set(invoices.map(i => String(i.billing_period || '')).filter(Boolean))];
-      view.month = periods.includes(currentMonth) ? currentMonth : '';
+    try {
+      const [inv, vend] = await Promise.all([
+        miCall(null),
+        vendorList()
+      ]);
+      if (seq !== loadSeq) return; // a newer load already won
+      invoices = inv.invoices || [];
+      vendors = vend || [];
+      drafts.clear();
+      if (view.month === null) {
+        const periods = [...new Set(invoices.map(i => String(i.billing_period || '')).filter(Boolean))];
+        view.month = periods.includes(currentMonth) ? currentMonth : '';
+      }
+      drawShell();
+    } catch (e) {
+      if (seq !== loadSeq) return; // a newer load already won
+      showLoadError();
     }
-    drawShell();
   };
   const mutate = async (call, okMsg) => {
     try {
@@ -102,6 +153,42 @@ export function renderBilling(ctx, root) {
       await load();
       if (okMsg) ctx.toast(okMsg);
     } catch (e) { ctx.toast(e.message, true); }
+  };
+
+  // §141 — Bill All: one run bills every monthly vendor not yet billed
+  // for the selected period. Panel edits (include / amount / covered
+  // dates) live in this map — the same survive-the-re-render pattern
+  // as the per-card drafts map — keyed by period + email so switching
+  // months never mixes runs. The last run's report also lives here so
+  // drawShell can repaint it after the post-run load().
+  const billAllEdits = new Map();
+  let billAllReport = null;
+  let billAllRunning = false;
+  const periodEvents = period => events.filter(e => String(e.date || '').slice(0, 7) === period);
+  // The dates a bill covers start ticked from the vendor's bookings in
+  // the period: admin.applications is the bookings join (one row per
+  // booking, carrying event_id, the event's date and the vendor's
+  // email), and an active booking is the data.js ACTIVE_BOOKING set.
+  const bookedEventIds = (email, period) => {
+    const ids = new Set();
+    for (const b of (ctx.state.admin?.applications || [])) {
+      if (cleanEmail(b.email) !== email) continue;
+      if (String(b.date || '').slice(0, 7) !== period) continue;
+      if (!['approved', 'held', 'paid'].includes(String(b.status || '').toLowerCase())) continue;
+      if (b.event_id) ids.add(String(b.event_id));
+    }
+    return ids;
+  };
+  const billAllRowState = (entry, period) => {
+    const key = period + '|' + entry.email;
+    if (!billAllEdits.has(key)) {
+      billAllEdits.set(key, {
+        include: true,
+        amount: entry.hasAmount ? (entry.amountCents / 100).toFixed(2) : '',
+        events: bookedEventIds(entry.email, period)
+      });
+    }
+    return billAllEdits.get(key);
   };
 
   function addBillCard() {
@@ -128,6 +215,14 @@ export function renderBilling(ctx, root) {
   function invoiceCard(i) {
     const draft = drafts.get(String(i.id)) || {};
     const fVal = (key, fallback) => draft[key] !== undefined ? draft[key] : fallback;
+    // §141: the card's method select no longer offers 'GoDaddy
+    // Invoice' (retired invoicing) — but a record already storing it
+    // (or any other legacy value) keeps that value as an option for
+    // THIS record only, so it displays correctly and a save never
+    // silently rewrites it to the first list entry.
+    const curMethod = fVal('method', i.payment_method || '');
+    const methodOpts = ['Cash', 'Credit Card'];
+    if (curMethod && !methodOpts.includes(curMethod)) methodOpts.push(curMethod);
     return `<article class="card vendor" data-bill-card="${esc(i.id)}">
       <div class="vendor-top">
         <div><h3>${esc(i.business || i.vendor_name || 'Vendor')}</h3>
@@ -148,7 +243,7 @@ export function renderBilling(ctx, root) {
       </select></label>
       <label class="sheet-field">Payment method<select data-f="method">
         <option value="">Choose method</option>
-        ${['Cash', 'Credit Card', 'GoDaddy Invoice'].map(m => `<option ${fVal('method', i.payment_method || '') === m ? 'selected' : ''}>${m}</option>`).join('')}
+        ${methodOpts.map(m => `<option ${curMethod === m ? 'selected' : ''}>${m}</option>`).join('')}
       </select></label>
       <p class="note"><strong>Stripe invoice:</strong> ${i.stripe_invoice_id ? (i.status === 'paid' ? 'Paid · ' : 'Sent · ') + esc(i.stripe_invoice_id) : 'Not sent yet'}</p>
       ${i.sent_at ? `<p class="note"><strong>Invoice email:</strong> Emailed · Last ${esc(new Date(i.sent_at).toLocaleString('en-US', { timeZone: 'America/New_York' }))} · to ${esc(i.vendor_email || '')}</p>` : ''}
@@ -504,6 +599,7 @@ export function renderBilling(ctx, root) {
     slot.innerHTML = `
       ${addBillCard()}
       <div id="v2-bill-roster-slot"></div>
+      <div id="v2-billall-slot"></div>
       <section>
         <h3 class="section-title">Invoices</h3>
         <div class="card filter-card">
@@ -518,7 +614,7 @@ export function renderBilling(ctx, root) {
       </section>`;
     slot.querySelector('#v2-bill-fmonth').value = view.month;
     slot.querySelector('#v2-bill-fstatus').value = view.status;
-    slot.querySelector('#v2-bill-fmonth').onchange = e => { view.month = e.target.value; drawList(); drawRoster(); };
+    slot.querySelector('#v2-bill-fmonth').onchange = e => { view.month = e.target.value; drawList(); drawRoster(); drawBillAll(); };
     slot.querySelector('#v2-bill-fstatus').onchange = e => { view.status = e.target.value; drawList(); };
     slot.querySelector('#v2-bill-find').oninput = e => { view.q = e.target.value.trim().toLowerCase(); drawList(); };
 
@@ -646,11 +742,157 @@ export function renderBilling(ctx, root) {
         ? entry.name + ' — bill started in the Add Bill form with their monthly amount. Tick the market dates it covers, then Add Bill.'
         : entry.name + ' — bill started in the Add Bill form. Enter the amount, tick the market dates it covers, then Add Bill.');
     }
+    // §141 — Bill All panel: one row per monthly vendor NOT yet billed
+    // for the selected period (the roster's billed rule decides — a
+    // vendor with a live invoice for the period is never in the run,
+    // so nobody can be double-billed by add-bill's append behavior).
+    // Amounts prefill from the stored monthly amount; covered dates
+    // start ticked from the vendor's bookings that month and can be
+    // re-ticked freely, exactly like the Add Bill form's checkboxes.
+    function billAllReportHtml(period) {
+      if (!billAllReport || billAllReport.period !== period) return '';
+      const { results, send } = billAllReport;
+      const sent = results.filter(r => r.outcome === 'sent').length;
+      const made = results.filter(r => r.outcome === 'draft').length;
+      const lines = results.filter(r => r.outcome === 'unsent' || r.outcome === 'failed')
+        .map(r => r.outcome === 'unsent'
+          ? `${esc(r.name)} — bill created as a draft, but the Stripe invoice didn't send: ${esc(r.error)}`
+          : `${esc(r.name)} — not billed: ${esc(r.error)}`);
+      return `<div class="billall-report"><p class="note"><strong>Bill All run:</strong> ${send ? `Sent ${sent} of ${results.length}` : `Created ${made} of ${results.length} as drafts`}.${lines.length ? '<br>' + lines.join('<br>') : ''}</p></div>`;
+    }
+    function drawBillAll() {
+      const baslot = slot.querySelector('#v2-billall-slot');
+      if (!baslot) return;
+      const period = view.month || currentMonth;
+      const roster = monthlyRoster(vendors, invoices, period);
+      const unbilled = roster.filter(r => !r.billed);
+      if (!roster.length) { baslot.innerHTML = ''; return; }
+      const evs = periodEvents(period);
+      baslot.innerHTML = `<section class="card">
+        <h3 class="section-title first">Bill All — ${esc(monthLabel(period))}</h3>
+        ${billAllReportHtml(period)}
+        ${unbilled.length ? `
+        <p class="note">Bill every monthly vendor who isn't billed yet for ${esc(monthLabel(period))} in one run. Amounts prefill from each vendor's monthly amount, and the dates each bill covers start ticked from their bookings — untick a vendor to skip them, or fix an amount before you run it.</p>
+        ${unbilled.map(entry => {
+          const st = billAllRowState(entry, period);
+          return `<div class="billall-row" data-ba-row="${esc(entry.email)}">
+          <label class="checkline"><input type="checkbox" data-ba-include ${st.include ? 'checked' : ''}> <strong>${esc(entry.name)}</strong></label>
+          <div class="contact">${esc(entry.email)}</div>
+          <label class="sheet-field">Amount ($)<input type="number" min="0.01" step="0.01" data-ba-amount value="${esc(st.amount)}" placeholder="${entry.hasAmount ? '' : 'No monthly amount set — enter one'}"></label>
+          <div class="mb-list bill-events">${evs.map(e => `
+            <label class="checkline"><input type="checkbox" data-ba-event value="${esc(e.id)}" ${st.events.has(String(e.id)) ? 'checked' : ''}> ${esc(nice(e.date))} — ${esc(e.location || '')}</label>`).join('') || '<p class="note">No market dates in this month.</p>'}
+          </div>
+        </div>`;
+        }).join('')}
+        <div class="sheet-actions"><button class="btn primary" id="v2-billall-go" ${billAllRunning ? 'disabled' : ''}>${billAllRunning ? 'Running…' : (stripeOn() ? 'Create & Send All' : 'Create All as Drafts')}</button></div>`
+        : `<p class="note">All ${roster.length} monthly billing vendors are billed for ${esc(monthLabel(period))}.</p>`}
+      </section>`;
+      baslot.querySelectorAll('[data-ba-row]').forEach(rowEl => {
+        const entry = unbilled.find(r => r.email === rowEl.dataset.baRow);
+        if (!entry) return;
+        const st = billAllRowState(entry, period);
+        rowEl.querySelector('[data-ba-include]').onchange = e => { st.include = e.target.checked; };
+        rowEl.querySelector('[data-ba-amount]').oninput = e => { st.amount = e.target.value; };
+        rowEl.querySelectorAll('[data-ba-event]').forEach(box => box.onchange = () => {
+          if (box.checked) st.events.add(box.value); else st.events.delete(box.value);
+        });
+      });
+      const go = baslot.querySelector('#v2-billall-go');
+      if (go) go.onclick = () => {
+        const rows = [], problems = [];
+        for (const entry of unbilled) {
+          const st = billAllRowState(entry, period);
+          if (!st.include) continue;
+          const cents = Math.round(Number(st.amount || 0) * 100);
+          if (!(cents > 0)) { problems.push({ name: entry.name, outcome: 'failed', error: 'No amount entered.' }); continue; }
+          const covered = evs.filter(e => st.events.has(String(e.id)));
+          rows.push({
+            entry,
+            amount: st.amount,
+            amountCents: cents,
+            eventIds: covered.map(e => String(e.id)),
+            dateLabels: covered.map(e => nice(e.date) + ' — ' + (e.location || ''))
+          });
+        }
+        if (!rows.length && !problems.length) { ctx.toast('No vendors are ticked for this run.', true); return; }
+        if (!rows.length) { billAllReport = { period, results: problems, send: stripeOn() }; drawBillAll(); return; }
+        billAllSheet(rows, period, stripeOn(), problems);
+      };
+    }
+    // One confirm sheet for the whole run: the count, the total, and
+    // every vendor + amount, so a wrong figure is spotted before
+    // anything sends. Stripe off turns the same sheet into a
+    // create-drafts run — never a dead end.
+    function billAllSheet(rows, period, send, problems) {
+      const total = rows.reduce((a, r) => a + r.amountCents, 0);
+      const count = rows.length + (problems || []).length;
+      ctx.openSheet(`
+        <h3 class="sheet-title">${send ? 'Send ' + count + ' bills?' : 'Create ' + count + ' bills as drafts?'}</h3>
+        <p class="note">${rows.length} bill${rows.length === 1 ? '' : 's'} for ${esc(monthLabel(period))} · Total: <strong>${usd(total)}</strong></p>
+        <p class="note">${rows.map(r => `${esc(r.entry.name)} — <strong>${usd(r.amountCents)}</strong>${r.dateLabels.length ? '<br>Covers: ' + r.dateLabels.map(d => esc(d)).join('<br>') : '<br>Covers: no market dates ticked'}`).join('<br>')}</p>
+        ${(problems || []).length ? `<p class="note">Skipped — no amount entered: ${problems.map(p => esc(p.name)).join(', ')}.</p>` : ''}
+        ${send
+          ? '<p class="note">Each vendor is emailed a Stripe invoice. Trinity Crafters Market is a Seastide Co. — the invoices and card charges will show Seastide.</p>'
+          : '<p class="note">Stripe is not connected yet, so these bills will be saved as drafts — you can send them once Stripe is connected.</p>'}
+        <div class="sheet-actions"><button class="btn" data-sheet-close>Cancel</button><button class="btn primary" id="v2-billall-confirm">${send ? 'Create & Send All' : 'Create All as Drafts'}</button></div>`);
+      ctx.sheetEl.querySelector('#v2-billall-confirm').onclick = () => {
+        ctx.closeSheet();
+        runBillAll(rows, period, send, problems || []);
+      };
+    }
+    // The run itself: strictly one vendor at a time — add-bill, then
+    // stripe-send (§140 semantics both: a cancelled row resurrects
+    // fresh, a sent bill lands as emailed) — and one vendor's failure
+    // never stops the rest. A bill whose send fails stays a draft
+    // with its Send button, exactly like the single-bill flow. The
+    // closing load() moves everyone billed into the roster's billed
+    // state in place; the report is stashed first so it survives the
+    // redraw and paints with the refreshed panel.
+    async function runBillAll(rows, period, send, preResults) {
+      if (billAllRunning) return;
+      billAllRunning = true;
+      billAllReport = null;
+      drawBillAll();
+      const results = [...(preResults || [])];
+      for (const r of rows) {
+        const payload = {
+          vendor_email: r.entry.email,
+          vendor_name: r.entry.vendor.name || '',
+          business: r.entry.vendor.business || '',
+          description: 'Monthly billing — ' + monthLabel(period),
+          amount: r.amount,
+          billing_period: period,
+          due_date: '',
+          event_ids: r.eventIds
+        };
+        try {
+          const added = await miCall('add-bill', payload);
+          applyInvoiceRow(added?.invoice);
+          if (!send) { results.push({ name: r.entry.name, outcome: 'draft' }); continue; }
+          try {
+            const sent = await miCall('stripe-send', { id: added?.invoice?.id });
+            applyInvoiceRow(sent?.invoice);
+            results.push({ name: r.entry.name, outcome: 'sent' });
+          } catch (e2) { results.push({ name: r.entry.name, outcome: 'unsent', error: e2.message }); }
+        } catch (e) { results.push({ name: r.entry.name, outcome: 'failed', error: e.message }); }
+      }
+      billAllRunning = false;
+      await load();
+      billAllReport = { period, results, send };
+      drawBillAll();
+      const sentCount = results.filter(x => x.outcome === 'sent').length;
+      const madeCount = results.filter(x => x.outcome === 'draft').length;
+      const badCount = results.filter(x => x.outcome === 'failed' || x.outcome === 'unsent').length;
+      ctx.toast(send
+        ? 'Bill All: sent ' + sentCount + ' of ' + results.length + ' bills.'
+        : 'Bill All: created ' + madeCount + ' of ' + results.length + ' bills as drafts.', badCount > 0);
+    }
+
     drawRoster();
+    drawBillAll();
     drawList();
   }
 
-  load().catch(e => {
-    slot.innerHTML = `<div class="card empty-card"><p><strong>Monthly Billing couldn't load.</strong></p><p class="muted">${esc(e.message)}</p></div>`;
-  });
+  // load() handles its own failures now (§141 error card + Retry).
+  load();
 }
