@@ -6,10 +6,10 @@
 // in the shared sheet system, every mutation re-fetches, and a save only
 // ever sends the fields it means to change (§5 R-7: the event-capacity
 // floor now bites only when capacity is actually reduced, server-side).
-import { api, esc, money, nice, niceShort, clock, getToken } from './api.js?v=20261217-142';
-import { standardizeArea, findVendorSpot, spotLabel } from './floorplan.js?v=20261217-142';
-import { vendorIdentityKey, normalizeSpace } from './data.js?v=20261217-142';
-import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261217-142';
+import { api, esc, money, nice, niceShort, clock, getToken } from './api.js?v=20261217-143';
+import { standardizeArea, findVendorSpot, spotLabel } from './floorplan.js?v=20261217-143';
+import { vendorIdentityKey, normalizeSpace } from './data.js?v=20261217-143';
+import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261217-143';
 
 const stamp = v => v ? new Date(v).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
 const intOr = (v, f) => { const n = parseInt(v, 10); return Number.isInteger(n) && n >= 0 ? n : f; };
@@ -587,7 +587,7 @@ export function renderArchive(ctx, root) {
     const bookedKeys = new Set(bookingRows.map(b => String(b.event_id) + '|' + vendorIdentityKey(b)));
     const importedRows = (a.importedAttendees || []).filter(i => archivedIds.has(String(i.event_id)) && !bookedKeys.has(String(i.event_id) + '|' + vendorIdentityKey(i))).map(i => {
       const e = evOf(i.event_id);
-      return { ...i, imported: true, status: i.cancelled ? 'cancelled' : (i.payment_status || 'paid'), date: e?.date || '', location: locName(e), space: normalizeSpace(i.space) || i.space || '' };
+      return { ...i, imported: true, status: i.cancelled ? 'cancelled' : (i.payment_status || 'unpaid'), date: e?.date || '', location: locName(e), space: normalizeSpace(i.space) || i.space || '' };
     });
     const rows = [...bookingRows, ...importedRows];
     const q = archView.q.trim().toLowerCase();

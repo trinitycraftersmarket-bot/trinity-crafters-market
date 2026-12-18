@@ -14,7 +14,8 @@ import {vendorPaymentHistory,recordManualPayment,ensureVendorPaymentColumns} fro
 import {logTumblerCredits,fixTumblerCreditEntries,addSeptemberTumblerCredits,addSeptember19TumblerCredit,topUpSeptemberTumblerCredits,logTumblerMade,deleteTumblerMade,listTumblerMade} from '../../server/tumbler-credit.mjs';
 import {pickAreaAttachment,allAreaAttachments,blockedRecipients} from '../../server/floorplan-mail.mjs';
 import {statementRateCents,marketForLocation,markFreeDays,buildStatementPdfBase64,statementFileName,statementEmailKey,freeDayVendor,bommeLeeStatementRows,regularYearRows2026} from '../../server/statements.mjs';
-import {stripeConfigured,stripeRequest,createAndSendStripeInvoice,createAndSendStripeInvoiceImported,voidStripeInvoiceForWaitlist,voidStripeInvoiceOnCancel,fetchStripeInvoice,settleStripeInvoicePaid,verifyStripeSignature,SEASTIDE_NOTE} from '../../server/stripe.mjs';
+import {stripeConfigured,stripeRequest,createAndSendStripeInvoice,createAndSendStripeInvoiceImported,voidStripeInvoiceForWaitlist,voidStripeInvoiceOnCancel,fetchStripeInvoice,settleStripeInvoicePaid,verifyStripeSignature,resendStripeInvoice,SEASTIDE_NOTE} from '../../server/stripe.mjs';
+import {ensureCompColumns,markBookingUnpaid,markComped,undoComp} from '../../server/payment-state.mjs';
 const json=(v,status=200)=>new Response(JSON.stringify(v),{status,headers:{'Content-Type':'application/json','Cache-Control':'no-store'}});
 const required=(s,n,max=200)=>{if(typeof s!=='string'||!s.trim()||s.length>max)throw Error('Please check '+n);return s.trim();};
 const htmlEsc=s=>String(s??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
@@ -54,7 +55,7 @@ async function loadSetupRows(sql,eventId){
   from market.bookings b join market.applications a on a.id=b.application_id left join market.categories c on c.id=a.category_id
   where b.event_id=${eventId} and b.status in ('approved','held','paid')
   union all
-  select 'imported'::text source,i.id,i.event_id,i.vendor_id,i.name,i.business,i.email,i.phone,nullif(i.category,'') category,lower(trim(i.space)) space,coalesce(nullif(i.payment_status,''),'paid') status,i.setup_arrival_time,
+  select 'imported'::text source,i.id,i.event_id,i.vendor_id,i.name,i.business,i.email,i.phone,nullif(i.category,'') category,lower(trim(i.space)) space,coalesce(nullif(i.payment_status,''),'unpaid') status,i.setup_arrival_time,
    coalesce(nullif(i.selling,''),nullif(i.category,''),'Local handmade goods') products
   from market.imported_attendees i where i.event_id=${eventId} and not coalesce(i.cancelled,false)
  ) q order by business,name`;
@@ -982,6 +983,7 @@ ${description}`;
   const applicationAttempts=await sql`select aa.*,c.name category_name from market.application_attempts aa left join market.categories c on c.id=aa.category_id where aa.last_seen_at>now()-interval '45 days' and aa.status<>'completed' order by case when aa.status in ('failed','draft','submitting') then 0 else 1 end,aa.last_seen_at desc limit 250`;
   await sql`alter table market.imported_attendees add column if not exists payment_reference text, add column if not exists approval_code text, add column if not exists card_brand text, add column if not exists card_last4 text, add column if not exists payment_processor_status text, add column if not exists paid_at timestamptz, add column if not exists featured_posted_at timestamptz, add column if not exists social_products text, add column if not exists payment_recorded_at timestamptz, add column if not exists payment_recorded_by text, add column if not exists cancellation_reason text, add column if not exists cancelled_at timestamptz, add column if not exists cancelled_by text, add column if not exists setup_tables smallint`;
   await sql`alter table market.bookings add column if not exists featured_posted_at timestamptz, add column if not exists social_products text, add column if not exists cancellation_reason text, add column if not exists cancelled_at timestamptz, add column if not exists cancelled_by text, add column if not exists setup_tables smallint`;
+  await ensureCompColumns(sql); // §143: comp flags (bookings) + comp fields (imported)
   await sql`alter table market.vendor_payments add column if not exists monthly_invoice_id uuid references market.vendor_invoices`;
   const monthlyInvoices=await sql`select vi.*,coalesce((select json_agg(json_build_object('id',vp.id,'amount',vp.amount,'payment_method',vp.payment_method,'paid_at',vp.paid_at,'note',vp.note,'recorded_by',vp.recorded_by,'receipt_sent_at',vp.receipt_sent_at) order by vp.paid_at asc,vp.created_at asc) from market.vendor_payments vp where vp.monthly_invoice_id=vi.id),'[]'::json) payments,coalesce((select sum(vp.amount) from market.vendor_payments vp where vp.monthly_invoice_id=vi.id),0)::int paid_total from market.vendor_invoices vi order by vi.created_at desc`;
   const paymentLog=await sql`select * from (
@@ -1216,6 +1218,7 @@ trinitycraftersmarket@gmail.com`;
  }
  if(action==='vendor-payment'){
   if(!u.admin)return json({error:'Organizer access only'},403);
+  await ensureCompColumns(sql); // §143: recording a real payment clears any comp on the record
   const amount=Math.round(Number(p.amount)*100);if(!Number.isFinite(amount)||amount<=0)throw Error('Enter a valid payment amount.');
   const paidAt=p.paid_at||new Date().toISOString(),method=p.payment_method||'cash',note=p.note||null;
   if(p.source==='pdf'){
@@ -1223,7 +1226,7 @@ trinitycraftersmarket@gmail.com`;
    const [v]=await sql`select id,name,business,email,vendor_id from market.imported_attendees where id=${importedId}`;if(!v)throw Error('Vendor not found.');
    const [pay]=await sql.begin(async tx=>{
     const [saved]=await tx`insert into market.vendor_payments(application_id,imported_attendee_id,booking_id,amount,payment_method,paid_at,note,vendor_id,recorded_by) values(null,${v.id},null,${amount},${method},${paidAt},${note},${v.vendor_id||null},${u.email}) returning *`;
-    await tx`update market.imported_attendees set invoice_amount=${amount},payment_status='paid',payment_method=${method},paid_at=${paidAt},payment_recorded_at=now(),payment_recorded_by=${u.email} where id=${v.id}`;
+    await tx`update market.imported_attendees set invoice_amount=${amount},payment_status='paid',payment_method=${method},paid_at=${paidAt},payment_recorded_at=now(),payment_recorded_by=${u.email},comp_reason=null,comp_prev_status=null where id=${v.id}`;
     await audit(tx,u,'imported vendor payment recorded',{id:v.id,payment_id:saved.id,amount,payment_method:method,note});
     return [saved];
    });
@@ -1241,7 +1244,7 @@ trinitycraftersmarket@gmail.com`;
    const [saved]=await tx`insert into market.vendor_payments(application_id,booking_id,amount,payment_method,paid_at,note,vendor_id,recorded_by) values(${v.id},${p.booking_id||null},${amount},${method},${paidAt},${note},${v.vendor_id||null},${u.email}) returning *`;
    if(booking){
     const reference=String(p.reference||'').trim()||('MANUAL-'+String(saved.id).slice(0,8).toUpperCase());
-    await tx`update market.bookings set status='paid',hold_until=null,payment_reference=${reference},payment_method=${method},paid_at=${paidAt} where id=${booking.id}`;
+    await tx`update market.bookings set status='paid',hold_until=null,payment_reference=${reference},payment_method=${method},paid_at=${paidAt},comped_at=null,comp_reason=null where id=${booking.id}`;
     await audit(tx,u,'vendor payment recorded',{application_id:v.id,booking_id:booking.id,payment_id:saved.id,amount,payment_method:method,reference,note});
    }
    return [saved];
@@ -1601,13 +1604,18 @@ trinitycraftersmarket@gmail.com`;
       select i.id from market.imported_attendees i where i.event_id=${event.id} and i.category_id=${cat.id}
     ) q`;
     const sold=cat.vendor_limit>0&&existing[0].n>=cat.vendor_limit;
-    await tx`insert into market.imported_attendees(event_id,name,business,email,phone,category,category_id,category_sold_out,space,source_file,attendance_state)
-      values(${event.id},${name},${business},${email},${phone},${cat.name},${cat.id},${sold},${String(row.space||'').trim().slice(0,80)},${source},'not_marked')`;
+    // §143: an imported row starts UNPAID unless the import data
+    // itself carries a payment status — before this, the insert left
+    // payment_status NULL and every roster read defaulted NULL to
+    // 'paid', so imported vendors showed Paid with no money recorded.
+    const payStatus=['paid','unpaid','monthly'].includes(String(row.payment_status||'').toLowerCase())?String(row.payment_status).toLowerCase():'unpaid';
+    await tx`insert into market.imported_attendees(event_id,name,business,email,phone,category,category_id,category_sold_out,space,source_file,attendance_state,payment_status)
+      values(${event.id},${name},${business},${email},${phone},${cat.name},${cat.id},${sold},${String(row.space||'').trim().slice(0,80)},${source},'not_marked',${payStatus})`;
     imported++;
    }
    await audit(tx,u,'pdf attendee import',{event_id:event.id,submitted:p.rows.length,imported,skipped,source_file:source});
   });
-  return json({ok:true,imported,skipped,status:'approved_and_paid'});
+  return json({ok:true,imported,skipped,status:'approved'});
  }
  if(action==='imported-payment'){
   if(!u.admin)return json({error:'Organizer access only'},403);
@@ -1895,7 +1903,7 @@ trinitycraftersmarket@gmail.com`;
  }
  if(action==='booking'){
  if(u.manager&&(!['approved','declined'].includes(p.status)||p.exception===true))return json({error:'Managers may approve or decline applications only.'},403);
- await ensureHallway(sql);await ensureCoupons(sql);
+ await ensureHallway(sql);await ensureCoupons(sql);await ensureCompColumns(sql);
  // §63: set inside the transaction when this approval settles a
  // $0 coupon booking as paid (read again after the transaction to
  // skip the Stripe invoice step).
@@ -1941,7 +1949,7 @@ trinitycraftersmarket@gmail.com`;
   await tx`update market.bookings set status='held',hold_until=now()+interval '24 hours',invoice_reference=${p.reference||null} where application_id=${b.application_id} and status='approved'`;
   await audit(tx,u,'booking held bulk',{id:b.id,application_id:b.application_id,count:siblings.length,reference:p.reference||null});
  } else {
-  await tx`update market.bookings set status=${targetStatus},decision_reason=case when ${p.status} in ('declined','waitlist') then ${p.reason?.trim()||null} else decision_reason end,cancellation_reason=case when ${p.status}='cancelled' then ${p.reason?.trim()||null} else cancellation_reason end,cancelled_at=case when ${p.status}='cancelled' then now() else cancelled_at end,cancelled_by=case when ${p.status}='cancelled' then ${u.email} else cancelled_by end,category_exception=${p.exception===true||b.category_exception},hold_until=case when ${p.status}='held' then now()+interval '24 hours' when ${p.status}='waitlist' then null else hold_until end,invoice_reference=case when ${p.status}='held' then ${p.reference||null} else invoice_reference end,payment_reference=case when ${p.status}='paid' then ${p.reference||null} else payment_reference end,payment_method=case when ${couponPaid} then ${'Coupon '+b.coupon_code} when ${p.status}='paid' then ${String(p.payment_method||'').slice(0,100)} else payment_method end,paid_at=case when ${couponPaid} then now() when ${p.status}='paid' then now() else paid_at end,waitlisted_at=case when ${p.status}='waitlist' then now() else waitlisted_at end,waitlist_offered_at=null where id=${b.id}`;if(b.status==='waitlist')await resolveOffers(tx,b.id,p.status==='approved'?'accepted':'superseded');
+  await tx`update market.bookings set status=${targetStatus},decision_reason=case when ${p.status} in ('declined','waitlist') then ${p.reason?.trim()||null} else decision_reason end,cancellation_reason=case when ${p.status}='cancelled' then ${p.reason?.trim()||null} else cancellation_reason end,cancelled_at=case when ${p.status}='cancelled' then now() else cancelled_at end,cancelled_by=case when ${p.status}='cancelled' then ${u.email} else cancelled_by end,category_exception=${p.exception===true||b.category_exception},hold_until=case when ${p.status}='held' then now()+interval '24 hours' when ${p.status}='waitlist' then null else hold_until end,invoice_reference=case when ${p.status}='held' then ${p.reference||null} else invoice_reference end,payment_reference=case when ${p.status}='paid' then ${p.reference||null} else payment_reference end,payment_method=case when ${couponPaid} then ${'Coupon '+b.coupon_code} when ${p.status}='paid' then ${String(p.payment_method||'').slice(0,100)} else payment_method end,paid_at=case when ${couponPaid} then now() when ${p.status}='paid' then now() else paid_at end,comped_at=case when ${couponPaid} or ${p.status}='paid' then null else comped_at end,comp_reason=case when ${couponPaid} or ${p.status}='paid' then null else comp_reason end,waitlisted_at=case when ${p.status}='waitlist' then now() else waitlisted_at end,waitlist_offered_at=null where id=${b.id}`;if(b.status==='waitlist')await resolveOffers(tx,b.id,p.status==='approved'?'accepted':'superseded');
   await audit(tx,u,'booking '+targetStatus,{id:b.id,exception:p.exception===true,reference:p.reference||null,reason:['cancelled','waitlist'].includes(p.status)?p.reason?.trim()||null:null,coupon_code:b.coupon_code||null,coupon_paid:couponPaid});
  }
  if(['approved','declined'].includes(p.status)){const [event]=await tx`select e.date,l.name location,l.address,l.market_name,e.title from market.events e join market.locations l on l.id=e.location_id where e.id=${b.event_id}`;const mail=decisionEmail({...b,status:p.status},event,p.reason?.trim()||'');await queue(tx,b.email,mail.subject,mail.body);if(p.status==='approved'){const day=marketDateLabel(event.date),link=(process.env.SITE_URL||'https://trinitylutzmarkets.com')+'/#account';await queue(tx,b.email,'Online check-in is ready — Trinity Crafters Market',`Hi ${b.name},\n\nYour vendor application for ${day} has been approved. Online check-in is now available.\n\nPlease sign in and choose your planned setup arrival time:\n${link}\n\nCompleting online check-in ahead of the market helps us make setup faster and keeps your arrival information on your vendor record.\n\nMarket: ${day}\nLocation: ${event.location}\n${event.address||''}\n\nThank you,\nTrinity Crafters Market\ntrinitycraftersmarket@gmail.com`);await audit(tx,u,'online check-in invitation queued',{id:b.id,event_id:b.event_id,email:b.email});}}
@@ -1961,6 +1969,56 @@ trinitycraftersmarket@gmail.com`;
   if(!inv)throw Error('Stripe invoice could not be read. Check the Stripe connection.');
   if(inv.status==='paid')await settleStripeInvoicePaid(sql,u,inv);
   return json({ok:true,status:inv.status});
+ }
+ // §143 (Scott, Dec 17, 2026): the unpaid vendor card's Resend
+ // invoice button. When the record already carries a Stripe invoice
+ // id, that SAME invoice is re-sent via Stripe's send endpoint (no
+ // duplicate, same invoice number); when none exists yet, this falls
+ // back to the existing create-and-send flows. A non-Stripe reference
+ // (a manual/GoDaddy invoice number) has nothing to resend in Stripe
+ // and says so instead of pretending.
+ if(action==='stripe-resend'){
+  if(!u.admin)return json({error:'Organizer access only'},403);
+  if(!stripeConfigured())throw Error('Stripe is not connected yet.');
+  if(p.imported){
+   const [i]=await sql`select id,email,stripe_invoice_id from market.imported_attendees where id=${p.id}`;
+   if(!i)throw Error('Vendor record not found.');
+   if(i.stripe_invoice_id&&/^in_/i.test(i.stripe_invoice_id)){
+    const r=await resendStripeInvoice(i.stripe_invoice_id);
+    await audit(sql,u,'stripe invoice resent',{id:i.id,invoice_id:i.stripe_invoice_id,imported:true});
+    return json({ok:true,invoice_id:r.id,resent:true,email:i.email||null});
+   }
+   const invoice=await createAndSendStripeInvoiceImported(sql,u,p.id);
+   return json({ok:true,invoice_id:invoice.id,created:true,email:i.email||null});
+  }
+  const [b]=await sql`select b.id,b.invoice_reference,b.status,a.email from market.bookings b join market.applications a on a.id=b.application_id where b.id=${p.id}`;
+  if(!b)throw Error('Booking not found.');
+  if(b.invoice_reference&&/^in_/i.test(b.invoice_reference)){
+   const r=await resendStripeInvoice(b.invoice_reference);
+   await audit(sql,u,'stripe invoice resent',{id:b.id,invoice_id:b.invoice_reference});
+   return json({ok:true,invoice_id:r.id,resent:true,email:b.email||null});
+  }
+  if(b.invoice_reference)throw Error('This booking\u2019s invoice reference is not a Stripe invoice, so there is nothing to resend in Stripe.');
+  const invoice=await createAndSendStripeInvoice(sql,u,p.id);
+  return json({ok:true,invoice_id:invoice.id,created:true,email:b.email||null});
+ }
+ // §143: correct a paid stamp that has no money behind it (Verde
+ // Soap & Candle Co — see server/payment-state.mjs for the guards).
+ if(action==='mark-unpaid'){
+  if(!u.admin)return json({error:'Organizer access only'},403);
+  const r=await markBookingUnpaid(sql,u,p.id);
+  return json({ok:true,...r});
+ }
+ // §143: comps — a vendor who owes nothing and must not be chased.
+ if(action==='mark-comped'){
+  if(!u.admin)return json({error:'Organizer access only'},403);
+  const r=await markComped(sql,u,{kind:p.imported?'imported':'booking',id:p.id,reason:p.reason});
+  return json({ok:true,...r});
+ }
+ if(action==='undo-comp'){
+  if(!u.admin)return json({error:'Organizer access only'},403);
+  const r=await undoComp(sql,u,{kind:p.imported?'imported':'booking',id:p.id});
+  return json({ok:true,...r});
  }
  if(action==='social-products'){
   if(!u.admin)return json({error:'Organizer access only'},403);

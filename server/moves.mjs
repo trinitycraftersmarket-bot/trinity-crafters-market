@@ -63,7 +63,7 @@ export async function loadMoveSource(tx, sourceType, sourceId) {
   }
   const [r] = await tx`select i.*, c.name as category from market.imported_attendees i left join market.categories c on c.id = i.category_id where i.id = ${sourceId}`;
   if (!r) return null;
-  const status = r.cancelled ? 'cancelled' : (r.payment_status || 'paid');
+  const status = r.cancelled ? 'cancelled' : (r.payment_status || 'unpaid');
   return {source_id: r.id, source_type: 'imported', event_id: r.event_id, space: normalizeSpace(r.space), status,
     application_id: null, user_id: null, name: r.name, email: r.email, business: r.business, phone: r.phone,
     category_id: r.category_id, category: r.category, vendor_id: null,

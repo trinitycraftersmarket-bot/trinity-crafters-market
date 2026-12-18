@@ -4,7 +4,7 @@
 // with three totals). Pure functions over the admin payload, ported from the
 // legacy invoiceCenter() math: same rows, same amounts, same due rules.
 // No fetching, no DOM, no mutation of the payload.
-import { dateOf } from './api.js?v=20261217-142';
+import { dateOf } from './api.js?v=20261217-143';
 
 // One invoice row per owed/payable record, across the three legacy sources:
 // regular bookings (approved/held/paid), imported-attendee invoices, and
@@ -13,10 +13,12 @@ import { dateOf } from './api.js?v=20261217-142';
 export function invoiceRows(admin) {
   const findEvent = id => (admin.allEvents || []).find(e => String(e.id) === String(id)) || (admin.events || []).find(e => String(e.id) === String(id));
   const regular = (admin.applications || [])
-    .filter(x => ['approved', 'held', 'paid'].includes(x.status))
+    // §143: a comped record is not a receivable — it leaves this list
+    // (and with it the Payments-due screen, which reads the same rows).
+    .filter(x => ['approved', 'held', 'paid'].includes(x.status) && !x.comped_at)
     .map(x => ({ ...x, kind: 'regular', amount: Number(x.price || 0), paystatus: x.status === 'paid' ? 'paid' : 'unpaid', due: x.hold_until || null, event: findEvent(x.event_id) }));
   const imported = (admin.importedAttendees || [])
-    .filter(x => x.invoice_amount != null && String(x.payment_method || '').toLowerCase() !== 'monthly billing')
+    .filter(x => x.invoice_amount != null && x.payment_status !== 'comped' && String(x.payment_method || '').toLowerCase() !== 'monthly billing')
     .map(x => ({ ...x, kind: 'imported', amount: Number(x.invoice_amount || 0), paystatus: x.payment_status || 'unpaid', due: x.invoice_due_date || null, event: findEvent(x.event_id) }));
   const monthly = (admin.monthlyInvoices || [])
     // §58: a cancelled monthly invoice is due $0 — billing.js dueOf()

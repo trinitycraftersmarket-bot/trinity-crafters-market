@@ -39,6 +39,9 @@ async function ensureInvoiceHoldLadder(){
  await sql`alter table market.bookings add column if not exists invoice_reminder1_sent_at timestamptz`;
  await sql`alter table market.bookings add column if not exists invoice_reminder2_sent_at timestamptz`;
  await sql`alter table market.bookings add column if not exists invoice_closeout_at timestamptz`;
+ // §143: comp flag — comped bookings are out of every payment chase
+ // below (the selects filter on it, so the column must exist first).
+ await sql`alter table market.bookings add column if not exists comped_at timestamptz`;
  await sql`alter table market.bookings add column if not exists waitlisted_at timestamptz`;
  await sql`alter table market.applications add column if not exists payment_reminder_exempt boolean not null default false`;
  // One-time seed (settings marker): Pat's Potions (Pat Elalem) pays on
@@ -74,6 +77,7 @@ async function sweepInvoiceHoldLadder(){
   join market.events e on e.id=b.event_id
   join market.locations l on l.id=e.location_id
   where b.status='held'
+    and b.comped_at is null
     and nullif(trim(b.invoice_reference),'') is not null
     and not coalesce(a.payment_reminder_exempt,false)
     and (e.date+coalesce(e.start_time,time '10:00')) > (now() at time zone 'America/New_York')`;
@@ -142,7 +146,7 @@ async function handleHeldPayments(){
   join market.applications a on a.id=b.application_id
   join market.events e on e.id=b.event_id
   join market.locations l on l.id=e.location_id
-  where b.status='held'`;
+  where b.status='held' and b.comped_at is null`;
  for(const b of held){
   if(b.invoice_reference&&stripeConfigured()){
    const inv=await fetchStripeInvoice(b.invoice_reference);
@@ -206,6 +210,9 @@ async function handleHeldPayments(){
 // this ladder's cancel set, and vice versa, so nothing double-fires.
 async function ensureMonthlyBillingLadder(){
  const sql=db();
+ // §143: the cancel rung below filters comped imported records on
+ // payment_status — make sure the column exists before it is read.
+ await sql`alter table market.imported_attendees add column if not exists payment_status text`;
  await sql`alter table market.applications add column if not exists monthly_billing_active boolean not null default false`;
  await sql`alter table market.applications add column if not exists payment_reminder_exempt boolean not null default false`;
  await sql`alter table market.vendor_invoices add column if not exists billing_period text, add column if not exists amount integer not null default 0, add column if not exists discount integer not null default 0, add column if not exists vendor_name text, add column if not exists business text`;
@@ -284,7 +291,7 @@ async function sweepMonthlyBillingLadder(){
     if(!claimed.length)return;
     did=true;
     if(hasBookings){
-     const books=await tx`select b.id,b.event_id,b.space,b.invoice_reference from market.bookings b join market.events e on e.id=b.event_id where b.application_id in (select id from market.applications where lower(email)=lower(${vi.vendor_email})) and to_char(e.date,'YYYY-MM')=${period} and b.status in ('approved','held')`;
+     const books=await tx`select b.id,b.event_id,b.space,b.invoice_reference from market.bookings b join market.events e on e.id=b.event_id where b.application_id in (select id from market.applications where lower(email)=lower(${vi.vendor_email})) and to_char(e.date,'YYYY-MM')=${period} and b.status in ('approved','held') and b.comped_at is null`;
      for(const b of books){
       await tx`update market.bookings set status='cancelled',hold_until=null where id=${b.id}`;
       voidRefs.push({id:b.id,invoice:b.invoice_reference});
@@ -293,7 +300,7 @@ async function sweepMonthlyBillingLadder(){
      }
     }
     if(hasImported){
-     const atts=await tx`select i.id,i.stripe_invoice_id from market.imported_attendees i join market.events e on e.id=i.event_id where lower(trim(both ' ,' from i.email))=lower(${vi.vendor_email}) and to_char(e.date,'YYYY-MM')=${period} and not coalesce(i.cancelled,false)`;
+     const atts=await tx`select i.id,i.stripe_invoice_id from market.imported_attendees i join market.events e on e.id=i.event_id where lower(trim(both ' ,' from i.email))=lower(${vi.vendor_email}) and to_char(e.date,'YYYY-MM')=${period} and not coalesce(i.cancelled,false) and coalesce(i.payment_status,'')<>'comped'`;
      for(const a of atts){
       await tx`update market.imported_attendees set cancelled=true where id=${a.id}`;
       voidRefs.push({id:a.id,invoice:a.stripe_invoice_id,imported:true});

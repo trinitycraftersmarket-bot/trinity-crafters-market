@@ -218,6 +218,24 @@ export async function stripeInvoiceStatus(invoiceId){
  if(!stripeConfigured()||!invoiceId)return null;
  try{const inv=await stripeRequest('/v1/invoices/'+encodeURIComponent(invoiceId));return inv.status||null;}catch{return null;}
 }
+
+// §143 (Scott, Dec 17, 2026): re-send an EXISTING Stripe invoice —
+// the vendor gets the same invoice (same number) emailed again via
+// Stripe's send endpoint; no duplicate invoice is created. A draft
+// is finalized first (the create flow always finalizes, so a draft
+// here means it never went out). A paid invoice has nothing to
+// resend and a void one can never be paid — both refuse plainly so
+// the caller can fall back or report instead of silently succeeding.
+export async function resendStripeInvoice(invoiceId){
+ if(!invoiceId||!/^in_/i.test(String(invoiceId)))throw Error('That record has no Stripe invoice to resend.');
+ if(!stripeConfigured())throw Error('Stripe is not connected yet.');
+ const inv=await stripeRequest('/v1/invoices/'+encodeURIComponent(invoiceId));
+ if(inv.status==='paid')throw Error('That invoice is already paid — there is nothing to resend.');
+ if(inv.status==='void'||inv.status==='uncollectible')throw Error('That Stripe invoice was voided, so it cannot be resent. Create a new invoice instead.');
+ if(inv.status==='draft')await stripeRequest('/v1/invoices/'+encodeURIComponent(invoiceId)+'/finalize',{method:'POST',form:{}});
+ const sent=await stripeRequest('/v1/invoices/'+encodeURIComponent(invoiceId)+'/send',{method:'POST',form:{}});
+ return {id:invoiceId,status:sent.status||inv.status};
+}
 export async function fetchStripeInvoice(invoiceId){
  if(!stripeConfigured()||!invoiceId)return null;
  try{return await stripeRequest('/v1/invoices/'+encodeURIComponent(invoiceId));}catch{return null;}

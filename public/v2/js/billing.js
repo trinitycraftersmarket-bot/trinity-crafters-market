@@ -10,8 +10,8 @@
 // email-receipt against the shared vendor_payments ledger. Due is the
 // BALANCE (total − paid_total, which the list attaches per invoice); a
 // partially covered invoice carries the stored status 'partial'.
-import { api, esc, getToken, nice } from './api.js?v=20261217-142';
-import { monthlyRoster, rosterPrefill, cleanEmail } from './roster.js?v=20261217-142';
+import { api, esc, getToken, nice } from './api.js?v=20261217-143';
+import { monthlyRoster, rosterPrefill, cleanEmail } from './roster.js?v=20261217-143';
 
 const usd = n => '$' + (Number(n || 0) / 100).toFixed(2);
 const DISCOUNT_REASONS = ['Barter', 'Free day', 'Credit applied', 'Rate adjustment', 'Tumbler credit', 'Other'];
@@ -229,6 +229,7 @@ export function renderBilling(ctx, root) {
       if (cleanEmail(b.email) !== email) continue;
       if (String(b.date || '').slice(0, 7) !== period) continue;
       if (!['approved', 'held', 'paid'].includes(String(b.status || '').toLowerCase())) continue;
+      if (b.comped_at) continue; // §143: a comped date is never billed
       if (b.event_id) ids.add(String(b.event_id));
     }
     return ids;

@@ -5,10 +5,10 @@
 // that fresh data. This screen never edits a local copy of a row, so what
 // it shows is always what the server has — and it survives a reload,
 // because a reload does the same fetch.
-import { api, esc, money, nice, clock, marketName, isToday } from './api.js?v=20261217-142';
-import { attendeeRows, eventStats } from './data.js?v=20261217-142';
-import { renderSavedFloorPlan } from './floorplan.js?v=20261217-142';
-import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261217-142';
+import { api, esc, money, nice, clock, marketName, isToday } from './api.js?v=20261217-143';
+import { attendeeRows, eventStats } from './data.js?v=20261217-143';
+import { renderSavedFloorPlan } from './floorplan.js?v=20261217-143';
+import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261217-143';
 
 const INSP_LABEL = { not_inspected: 'Inspection: Pending', approved: 'Inspection: Approved', needs_correction: 'Needs correction', refused: 'Inspection: Refused' };
 const INSP_CLASS = { not_inspected: 'warn', approved: 'ok', needs_correction: 'bad', refused: 'bad' };
@@ -17,6 +17,8 @@ let view = { eventId: '', q: '', filter: 'all' };
 
 function payChip(r) {
   if (r.payStatus === 'paid') return `<span class="status ok">Paid${r.amount ? ' · ' + money(r.amount) : ''}</span>`;
+  // §143: comped is its own neutral state — owes nothing, never "Unpaid".
+  if (r.payStatus === 'comped') return `<span class="status neutral">Comped${r.compReason ? ' · ' + esc(r.compReason) : ''}</span>`;
   return `<span class="status warn">Unpaid${r.amount ? ' · ' + money(r.amount) + ' due' : ''}</span>`;
 }
 function attendanceChip(r) {
@@ -72,6 +74,9 @@ function cardHtml(r, admin) {
           ? `<button class="btn small" data-act="attendance" data-state="clear" data-id="${esc(r.id)}" data-imported="${r.imported ? '1' : '0'}">Undo check-in</button>`
           : `<button class="btn primary small" data-act="attendance" data-state="checked_in" data-id="${esc(r.id)}" data-imported="${r.imported ? '1' : '0'}">Check in</button>`)
         : `<button class="btn primary small" data-act="inspect" data-status="approved" data-id="${esc(r.id)}" data-imported="${r.imported ? '1' : '0'}">Approve inspection</button>`}
+      ${r.payStatus === 'unpaid' ? `
+      ${admin?.integrations?.stripe ? `<button class="btn small" data-act="resend" data-id="${esc(r.id)}" data-imported="${r.imported ? '1' : '0'}">Resend invoice</button>` : ''}
+      <button class="btn primary small" data-act="pay" data-id="${esc(r.id)}" data-imported="${r.imported ? '1' : '0'}">Paid</button>` : ''}
       <button class="btn small ghost" data-act="more" data-id="${esc(r.id)}" data-imported="${r.imported ? '1' : '0'}">More ⋯</button>
     </div>
   </article>`;
@@ -221,6 +226,85 @@ export function renderEventDay(ctx, root, params = {}) {
     };
   };
 
+  // §143 (Scott, Dec 17, 2026): the unpaid card's Paid button — the
+  // same record-payment sheet the Attendees screen and the Invoice
+  // Center use (api 'vendor-payment'), prefilled with the balance
+  // due; the method list carries no 'GoDaddy Invoice' (§141).
+  const paySheet = row => {
+    ctx.openSheet(`
+      <h3 class="sheet-title">Record payment</h3>
+      <p><strong>${esc(row.business || row.name || 'Vendor')}</strong><br>${esc(nice(event.date))}</p>
+      <form id="v2-ed-pay-form">
+        <label class="sheet-field">Amount ($)<input name="amount" type="number" min="0.01" step="0.01" value="${(row.amount / 100).toFixed(2)}" required></label>
+        <label class="sheet-field">Payment method<select name="payment_method"><option>GoDaddy Payments</option><option>Stripe</option><option>PayPal</option><option>Cash</option><option>Check</option><option>Other</option></select></label>
+        <label class="sheet-field">Note<input name="note" placeholder="Optional note or transaction reference"></label>
+        <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Cancel</button><button class="btn primary">Record payment &amp; mark paid</button></div>
+      </form>`);
+    ctx.sheetEl.querySelector('#v2-ed-pay-form').onsubmit = e => {
+      e.preventDefault();
+      const f = new FormData(e.target);
+      ctx.closeSheet();
+      mutate(() => api('vendor-payment', {
+        application_id: row.imported ? row.id : row.application_id,
+        source: row.imported ? 'pdf' : 'application',
+        imported_attendee_id: row.imported ? row.id : null,
+        booking_id: row.imported ? null : row.id,
+        amount: Number(f.get('amount')),
+        payment_method: f.get('payment_method'),
+        note: f.get('note')
+      }), 'Payment recorded and vendor marked paid.');
+    };
+  };
+
+  // §143: Resend invoice — the server re-sends the SAME Stripe
+  // invoice when one exists and creates-and-sends otherwise; the
+  // toast names the address it went to.
+  const resendInvoice = async row => {
+    try {
+      const v = await api('stripe-resend', { id: row.id, imported: row.imported });
+      await ctx.refreshAdmin();
+      draw();
+      ctx.toast(v.created ? 'Invoice sent to ' + (v.email || 'the vendor') + '.' : 'Invoice re-sent to ' + (v.email || 'the vendor') + '.');
+    } catch (e) { ctx.toast(e.message, true); }
+  };
+
+  // §143: comp sheets — Mark as comped (reason required) and Undo
+  // comp, shared shape with the Attendees screen's copies.
+  const compSheet = row => {
+    ctx.openSheet(`
+      <h3 class="sheet-title">Mark as comped</h3>
+      <p><strong>${esc(row.business || row.name || 'Vendor')}</strong><br>${esc(nice(event.date))} · ${money(row.amount)} due</p>
+      <form id="v2-ed-comp-form">
+        <label class="sheet-field">Reason for the comp (required — shows on the vendor's card)<textarea name="reason" rows="2" maxlength="200" required placeholder="Example: Moved from a rained-out date"></textarea></label>
+        <p class="note">Comping means this vendor owes nothing for this date: the Unpaid chip becomes a Comped chip, payment reminders and the 24-hour auto-cancel skip them, and any live Stripe invoice for this booking is voided. A monthly invoice that already covers this date is not changed — adjust it from Monthly Billing if needed.</p>
+        <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Cancel</button><button class="btn primary">Mark as comped</button></div>
+      </form>`);
+    ctx.sheetEl.querySelector('#v2-ed-comp-form').onsubmit = e => {
+      e.preventDefault();
+      const reason = new FormData(e.target).get('reason');
+      ctx.closeSheet();
+      mutate(() => api('mark-comped', { id: row.id, imported: row.imported, reason }),
+        (row.business || row.name || 'Vendor') + ' marked comped — nothing due for this date.');
+    };
+  };
+  const undoComp = row => mutate(
+    () => api('undo-comp', { id: row.id, imported: row.imported }),
+    'Comp removed — ' + (row.business || row.name || 'Vendor') + ' shows as unpaid again.');
+  // §143: Mark unpaid — the correction for a paid stamp with no
+  // money behind it (bookings only; the server refuses when real
+  // payments are recorded).
+  const markUnpaidSheet = row => {
+    ctx.openSheet(`
+      <h3 class="sheet-title">Mark unpaid</h3>
+      <p><strong>${esc(row.business || row.name || 'Vendor')}</strong><br>${esc(nice(event.date))} · shows Paid · ${money(row.amount)}</p>
+      <p class="note">Use this only when the Paid stamp is wrong and no payment was actually received. The booking goes back to approved/unpaid and the correction is written to the audit log. If payments are recorded for this booking, the server refuses and the payment record has to be corrected instead.</p>
+      <div class="sheet-actions"><button class="btn" data-sheet-close>Keep as paid</button><button class="btn danger" id="v2-ed-unpaid-go">Mark unpaid</button></div>`);
+    ctx.sheetEl.querySelector('#v2-ed-unpaid-go').onclick = () => {
+      ctx.closeSheet();
+      mutate(() => api('mark-unpaid', { id: row.id }), 'Paid stamp corrected — booking is unpaid again.');
+    };
+  };
+
   const moreSheet = row => {
     const insp = row.inspection_status;
     // §119: the Event Day More sheet carries the discipline rows and
@@ -242,11 +326,17 @@ export function renderEventDay(ctx, root, params = {}) {
         ${ban
           ? `<button class="menu-item" data-more-act="unban"><span><b>Unban vendor</b><span>Lifts the ban — cancelled bookings are not restored</span></span><span class="chev">›</span></button>`
           : `<button class="menu-item" data-more-act="ban"><span><b>Ban vendor</b><span>Emails the ban, cancels future bookings, no refunds</span></span><span class="chev">›</span></button>`}
+        ${row.payStatus === 'unpaid' ? `<button class="menu-item" data-more-act="comp"><span><b>Mark as comped</b><span>Owes nothing for this date — stops payment reminders</span></span><span class="chev">›</span></button>` : ''}
+        ${row.payStatus === 'comped' ? `<button class="menu-item" data-more-act="uncomp"><span><b>Undo comp</b><span>Back to unpaid — the vendor owes for this date again</span></span><span class="chev">›</span></button>` : ''}
+        ${!row.imported && row.payStatus === 'paid' ? `<button class="menu-item" data-more-act="mark-unpaid"><span><b>Mark unpaid</b><span>Correct a Paid stamp when no payment was received</span></span><span class="chev">›</span></button>` : ''}
       </div>
       ${warningsHistoryHtml(warns)}`);
     ctx.sheetEl.querySelectorAll('[data-more-act]').forEach(b => b.onclick = () => {
       const act = b.dataset.moreAct;
       if (act === 'cancel') { cancelSheet(row); return; }
+      if (act === 'comp') { compSheet(row); return; }
+      if (act === 'uncomp') { ctx.closeSheet(); undoComp(row); return; }
+      if (act === 'mark-unpaid') { markUnpaidSheet(row); return; }
       if (act === 'warn') { warnSheet(ctx, row, { subtitle: nice(event.date), refresh: discRefresh }); return; }
       if (act === 'ban') { banSheet(ctx, row, { refresh: discRefresh }); return; }
       if (act === 'unban') { unbanSheet(ctx, row, ban, { refresh: discRefresh }); return; }
@@ -265,6 +355,8 @@ export function renderEventDay(ctx, root, params = {}) {
       if (!row) { ctx.toast('That vendor is no longer on the list — reloading.', true); ctx.refreshAdmin().then(draw); return; }
       if (btn.dataset.act === 'inspect') setInspection(row, btn.dataset.status, '');
       else if (btn.dataset.act === 'attendance') setAttendance(row, btn.dataset.state);
+      else if (btn.dataset.act === 'pay') paySheet(row);
+      else if (btn.dataset.act === 'resend') resendInvoice(row);
       else if (btn.dataset.act === 'more') moreSheet(row);
     });
   }

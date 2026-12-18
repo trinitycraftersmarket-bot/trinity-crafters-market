@@ -55,7 +55,10 @@ export function attendeeRows(admin, eventId) {
       ...b,
       imported: false,
       attendance: b.checked_in ? 'checked_in' : b.no_show ? 'no_show' : 'not_marked',
-      payStatus: b.status === 'paid' ? 'paid' : 'unpaid',
+      // §143: a comped booking (comped_at set) owes nothing — its own
+      // pay state, ahead of the workflow status.
+      payStatus: b.comped_at ? 'comped' : b.status === 'paid' ? 'paid' : 'unpaid',
+      compReason: b.comp_reason || '',
       amount: Number(b.price || 0),
       disclosed: b.description || ''
     }));
@@ -64,9 +67,14 @@ export function attendeeRows(admin, eventId) {
     .map(i => ({
       ...i,
       imported: true,
-      status: i.payment_status || 'paid',
+      // §143: an imported row with NO payment status recorded is
+      // UNPAID — before this it defaulted to 'paid' here (and in the
+      // classic app), so PDF-imported vendors showed Paid with no
+      // money ever recorded.
+      status: i.payment_status || 'unpaid',
       attendance: i.attendance_state || 'not_marked',
-      payStatus: (i.payment_status || 'paid') === 'paid' ? 'paid' : 'unpaid',
+      payStatus: i.payment_status === 'paid' ? 'paid' : i.payment_status === 'comped' ? 'comped' : 'unpaid',
+      compReason: i.comp_reason || '',
       amount: Number(i.invoice_amount || 0),
       disclosed: i.selling || i.category || '',
       approved_products: i.approved_products || i.selling || i.category || '',

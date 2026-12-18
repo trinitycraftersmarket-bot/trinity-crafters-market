@@ -9,12 +9,12 @@
 // (above all a failed / refused inspection) is never overwritten. Same
 // server-is-truth rule: every action is a server call, then a full re-fetch,
 // then a re-render from fresh data.
-import { api, fn, esc, money, nice, clock, marketName } from './api.js?v=20261217-142';
-import { attendeeRows, eventStats } from './data.js?v=20261217-142';
-import { parseAttendeePdf } from './pdfimport.js?v=20261217-142';
-import { printAttendance } from './print.js?v=20261217-142';
-import { imageAllowed, standardizeArea, findVendorSpot, resolvePins, composePlanCanvas, spotIds, spotLabel, spotLegend } from './floorplan.js?v=20261217-142';
-import { warningsFor as discWarningsFor, banFor as discBanFor, warnSheet as discWarnSheet, banSheet as discBanSheet, unbanSheet as discUnbanSheet } from './discipline.js?v=20261217-142';
+import { api, fn, esc, money, nice, clock, marketName } from './api.js?v=20261217-143';
+import { attendeeRows, eventStats } from './data.js?v=20261217-143';
+import { parseAttendeePdf } from './pdfimport.js?v=20261217-143';
+import { printAttendance } from './print.js?v=20261217-143';
+import { imageAllowed, standardizeArea, findVendorSpot, resolvePins, composePlanCanvas, spotIds, spotLabel, spotLegend } from './floorplan.js?v=20261217-143';
+import { warningsFor as discWarningsFor, banFor as discBanFor, warnSheet as discWarnSheet, banSheet as discBanSheet, unbanSheet as discUnbanSheet } from './discipline.js?v=20261217-143';
 
 const INSP_LABEL = { not_inspected: 'Inspection: Pending', approved: 'Inspection: Approved', needs_correction: 'Needs correction', refused: 'Inspection: Refused' };
 const INSP_PRINT = { not_inspected: 'Not inspected', approved: 'Approved', needs_correction: 'Needs correction', refused: 'Refused' };
@@ -25,6 +25,8 @@ let view = { eventId: '', q: '' };
 
 function payChip(r) {
   if (r.payStatus === 'paid') return `<span class="status ok">Paid${r.amount ? ' · ' + money(r.amount) : ''}</span>`;
+  // §143: comped is its own neutral state — owes nothing, never "Unpaid".
+  if (r.payStatus === 'comped') return `<span class="status neutral">Comped${r.compReason ? ' · ' + esc(r.compReason) : ''}</span>`;
   return `<span class="status warn">Unpaid${r.amount ? ' · ' + money(r.amount) + ' due' : ''}</span>`;
 }
 function attendanceChip(r) {
@@ -121,7 +123,8 @@ export function renderAttendees(ctx, root, params = {}) {
           : r.inspection_status === 'approved'
             ? `<button class="btn primary small" data-act="attendance" data-state="checked_in" data-id="${esc(r.id)}" data-imported="${r.imported ? '1' : '0'}">✓ Check in</button>`
             : `<button class="btn primary small" data-act="inspect-approve" data-id="${esc(r.id)}" data-imported="${r.imported ? '1' : '0'}">Approve inspection</button>`}
-        ${r.payStatus !== 'paid' ? `<button class="btn primary small" data-act="pay" data-id="${esc(r.id)}" data-imported="${r.imported ? '1' : '0'}">Record payment</button>` : ''}
+        ${r.payStatus === 'unpaid' && ctx.state.admin?.integrations?.stripe ? `<button class="btn small" data-act="resend" data-id="${esc(r.id)}" data-imported="${r.imported ? '1' : '0'}">Resend invoice</button>` : ''}
+        ${r.payStatus !== 'paid' && r.payStatus !== 'comped' ? `<button class="btn primary small" data-act="pay" data-id="${esc(r.id)}" data-imported="${r.imported ? '1' : '0'}">Record payment</button>` : ''}
         <button class="btn small ghost" data-act="more" data-id="${esc(r.id)}" data-imported="${r.imported ? '1' : '0'}">More ⋯</button>
       </div>
     </article>`;
@@ -259,6 +262,54 @@ export function renderAttendees(ctx, root, params = {}) {
       }), 'Payment recorded and vendor marked paid.');
     };
   }
+  // §143 (Scott, Dec 17, 2026): Resend invoice — the server re-sends
+  // the SAME Stripe invoice when one exists and creates-and-sends
+  // otherwise; the toast names the address it went to.
+  async function resendInvoice(r) {
+    try {
+      const v = await api('stripe-resend', { id: r.id, imported: r.imported });
+      await ctx.refreshAdmin();
+      draw();
+      ctx.toast(v.created ? 'Invoice sent to ' + (v.email || 'the vendor') + '.' : 'Invoice re-sent to ' + (v.email || 'the vendor') + '.');
+    } catch (e) { ctx.toast(e.message, true); }
+  }
+  // §143: comp sheets — Mark as comped (reason required) / Undo comp.
+  function compSheet(r) {
+    ctx.openSheet(`
+      <h3 class="sheet-title">Mark as comped</h3>
+      <p><strong>${esc(r.business || r.name || 'Vendor')}</strong><br>${esc(nice(event.date))} · ${money(r.amount)} due</p>
+      <form id="v2-att-comp-form">
+        <label class="sheet-field">Reason for the comp (required — shows on the vendor's card)<textarea name="reason" rows="2" maxlength="200" required placeholder="Example: Moved from a rained-out date"></textarea></label>
+        <p class="note">Comping means this vendor owes nothing for this date: the Unpaid chip becomes a Comped chip, payment reminders and the 24-hour auto-cancel skip them, and any live Stripe invoice for this record is voided. A monthly invoice that already covers this date is not changed — adjust it from Monthly Billing if needed.</p>
+        <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Cancel</button><button class="btn primary">Mark as comped</button></div>
+      </form>`);
+    ctx.sheetEl.querySelector('#v2-att-comp-form').onsubmit = e => {
+      e.preventDefault();
+      const reason = new FormData(e.target).get('reason');
+      ctx.closeSheet();
+      mutate(() => api('mark-comped', { id: r.id, imported: r.imported, reason }),
+        (r.business || r.name || 'Vendor') + ' marked comped — nothing due for this date.');
+    };
+  }
+  function undoComp(r) {
+    mutate(() => api('undo-comp', { id: r.id, imported: r.imported }),
+      'Comp removed — ' + (r.business || r.name || 'Vendor') + ' shows as unpaid again.');
+  }
+  // §143: Mark unpaid — corrects a booking's Paid stamp when no
+  // payment was actually received (the server refuses when real
+  // payments are recorded; imported records use the Invoice Center's
+  // Mark unpaid toggle instead).
+  function markUnpaidSheet(r) {
+    ctx.openSheet(`
+      <h3 class="sheet-title">Mark unpaid</h3>
+      <p><strong>${esc(r.business || r.name || 'Vendor')}</strong><br>${esc(nice(event.date))} · shows Paid · ${money(r.amount)}</p>
+      <p class="note">Use this only when the Paid stamp is wrong and no payment was actually received. The booking goes back to approved/unpaid and the correction is written to the audit log. If payments are recorded for this booking, the server refuses and the payment record has to be corrected instead.</p>
+      <div class="sheet-actions"><button class="btn" data-sheet-close>Keep as paid</button><button class="btn danger" id="v2-att-unpaid-go">Mark unpaid</button></div>`);
+    ctx.sheetEl.querySelector('#v2-att-unpaid-go').onclick = () => {
+      ctx.closeSheet();
+      mutate(() => api('mark-unpaid', { id: r.id }), 'Paid stamp corrected — booking is unpaid again.');
+    };
+  }
   function cancelSheet(r) {
     ctx.openSheet(`
       <h3 class="sheet-title">Cancel vendor</h3>
@@ -307,6 +358,9 @@ export function renderAttendees(ctx, root, params = {}) {
         ${String(r.email || '').trim() ? `<button class="menu-item" data-more="resend-setup"><span><b>Resend setup email</b><span>They say they never got it — email it to just this vendor again</span></span><span class="chev">›</span></button>` : ''}
         <button class="menu-item" data-more="featured"><span><b>Create featured vendor post</b><span>Draft, copy and mark them featured</span></span><span class="chev">›</span></button>
         <button class="menu-item" data-more="cancel"><span><b>Cancel vendor</b><span>Releases the space and emails a confirmation</span></span><span class="chev">›</span></button>
+        ${r.payStatus === 'unpaid' ? `<button class="menu-item" data-more="comp"><span><b>Mark as comped</b><span>Owes nothing for this date — stops payment reminders</span></span><span class="chev">›</span></button>` : ''}
+        ${r.payStatus === 'comped' ? `<button class="menu-item" data-more="uncomp"><span><b>Undo comp</b><span>Back to unpaid — the vendor owes for this date again</span></span><span class="chev">›</span></button>` : ''}
+        ${!r.imported && r.payStatus === 'paid' ? `<button class="menu-item" data-more="mark-unpaid"><span><b>Mark unpaid</b><span>Correct a Paid stamp when no payment was received</span></span><span class="chev">›</span></button>` : ''}
         <button class="menu-item" data-more="warn"><span><b>Pack-up warning</b><span>Emails a written warning — stays on their account</span></span><span class="chev">›</span></button>
         ${ban
           ? `<button class="menu-item" data-more="unban"><span><b>Unban vendor</b><span>Lifts the ban — cancelled bookings are not restored</span></span><span class="chev">›</span></button>`
@@ -317,6 +371,9 @@ export function renderAttendees(ctx, root, params = {}) {
       const act = b.dataset.more;
       if (act === 'featured') featuredSheet(r);
       else if (act === 'cancel') cancelSheet(r);
+      else if (act === 'comp') compSheet(r);
+      else if (act === 'uncomp') { ctx.closeSheet(); undoComp(r); }
+      else if (act === 'mark-unpaid') markUnpaidSheet(r);
       else if (act === 'warn') warnSheet(r);
       else if (act === 'ban') banSheet(r);
       else if (act === 'unban') unbanSheet(r, ban);
@@ -332,6 +389,7 @@ export function renderAttendees(ctx, root, params = {}) {
       if (btn.dataset.act === 'move-space') moveSpaceSheet(r);
       else if (btn.dataset.act === 'move-date') moveDateSheet(r);
       else if (btn.dataset.act === 'pay') paySheet(r);
+      else if (btn.dataset.act === 'resend') resendInvoice(r);
       else if (btn.dataset.act === 'more') moreSheet(r);
       else if (btn.dataset.act === 'inspect-approve') mutate(
         () => api('inspection', { id: r.id, imported: r.imported, status: 'approved', notes: '' }),

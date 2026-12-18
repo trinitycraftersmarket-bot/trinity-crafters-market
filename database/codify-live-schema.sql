@@ -665,6 +665,15 @@ insert into market.categories(name, active, vendor_limit)
   select '501c', true, 1
   where not exists (select 1 from market.categories where lower(name) = '501c');
 
+-- §143 (Dec 17, 2026): comps. A booking carries the comp as a flag
+-- (comped_at + comp_reason) because its status is a workflow state;
+-- an imported attendee carries the reason + the pre-comp status for
+-- undo (its comp itself is the payment_status value 'comped').
+alter table market.bookings add column if not exists comped_at timestamptz;
+alter table market.bookings add column if not exists comp_reason text;
+alter table market.imported_attendees add column if not exists comp_reason text;
+alter table market.imported_attendees add column if not exists comp_prev_status text;
+
 -- ----------------------------------------------------------------------------
 -- 14. Notes — known discrepancies deliberately NOT changed by this file
 -- ----------------------------------------------------------------------------
