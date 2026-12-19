@@ -5,10 +5,10 @@
 // `manager` payload does not carry (prices, payment internals,
 // inspection on booking rows) are not rendered at all. Everything
 // renders from the manager payload; every mutation re-fetches it.
-import { api, fn, esc, money, nice } from './api.js?v=20261219-145';
-import { invoiceChoiceSheet } from './discipline.js?v=20261219-145';
-import { managerAttendeeRows } from './data.js?v=20261219-145';
-import { renderSavedFloorPlan } from './floorplan.js?v=20261219-145';
+import { api, fn, esc, money, nice } from './api.js?v=20261219-146';
+import { invoiceChoiceSheet } from './discipline.js?v=20261219-146';
+import { managerAttendeeRows } from './data.js?v=20261219-146';
+import { renderSavedFloorPlan } from './floorplan.js?v=20261219-146';
 
 const todayStr = () => new Date().toLocaleDateString('en-CA');
 const fmtWhen = v => v ? new Date(v).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '—';
@@ -66,8 +66,11 @@ export function renderManagerHome(ctx, root) {
 // arrive without them and render without the editor, by design.
 export function renderManagerEventDay(ctx, root, { attendeesMode = false } = {}) {
   const m = ctx.state.manager || { events: [] };
-  const events = [...(m.events || [])].sort((a, b) => String(b.date).localeCompare(String(a.date)));
-  const upcoming = events.filter(e => String(e.date) >= todayStr()).sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  // §146 (Scott, Dec 19, 2026): the manager payload is upcoming-only
+  // already; the date chips now read soonest first (they were sorted
+  // newest-first, so the chips led with the furthest-out dates).
+  const events = [...(m.events || [])].sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  const upcoming = events.filter(e => String(e.date) >= todayStr());
   let eventId = String((upcoming[0] || events[0])?.id || '');
   let query = '';
   root.innerHTML = `
@@ -355,7 +358,8 @@ export function renderManagerApplications(ctx, root, { waitlistOnly = false } = 
 // shared renderer already iterates all of the event's areas (multi-area
 // events included). Editing stays organizer-only this stage.
 export function renderManagerFloor(ctx, root) {
-  const events = [...(ctx.state.manager?.events || [])].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  // §146: soonest first, so the picker opens on the next market date.
+  const events = [...(ctx.state.manager?.events || [])].sort((a, b) => String(a.date).localeCompare(String(b.date)));
   let eventId = String(events[0]?.id || '');
   root.innerHTML = `
     <p class="eyebrow">Setup</p>

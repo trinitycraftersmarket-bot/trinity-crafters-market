@@ -7,7 +7,7 @@
 // is read back per recipient from the mail queue: the screen lists
 // delivered, failed (with the reason) and still-queued separately and
 // never calls a queued or failed email "sent".
-import { fnq, esc, nice } from './api.js?v=20261219-145';
+import { fnq, esc, nice, todayKey } from './api.js?v=20261219-146';
 
 const FLYER_MAX_BYTES = 10 * 1024 * 1024;
 
@@ -66,6 +66,14 @@ export function renderFlyer(ctx, root) {
       box.innerHTML = `<p class="note flag-note"><strong>Email a Flyer couldn't load.</strong><br>${esc(e.message)}</p>`;
       return;
     }
+    // §146 (Scott, Dec 19, 2026): the Market date picker offers only
+    // today and future market dates, soonest first — the same §114
+    // filter Vendor Communications already had, applied here after
+    // Scott's screenshot showed this picker still listing dates back
+    // to September. The events endpoint itself stays untouched.
+    const upcoming = (events || [])
+      .filter(e => String(e.date || '').slice(0, 10) >= todayKey())
+      .sort((a, b) => String(a.date).localeCompare(String(b.date)));
     box.innerHTML = `
       <form id="v2-flyer-form">
         <div class="sheet-grid">
@@ -73,7 +81,7 @@ export function renderFlyer(ctx, root) {
             <select id="flyer-mode"><option value="event">Market Date</option><option value="all">All Vendors</option><option value="regulars">Regulars Only</option></select>
           </label>
           <label class="sheet-field" id="flyer-event-wrap">Market date
-            <select id="flyer-event">${(events || []).map(e => `<option value="${esc(e.id)}">${esc(nice(e.date))} — ${esc(e.market_name || e.title || '')} — ${esc(e.location || '')}</option>`).join('')}</select>
+            <select id="flyer-event">${upcoming.length ? upcoming.map(e => `<option value="${esc(e.id)}">${esc(nice(e.date))} — ${esc(e.market_name || e.title || '')} — ${esc(e.location || '')}</option>`).join('') : '<option value="">No upcoming market dates</option>'}</select>
           </label>
         </div>
         <div class="note" id="flyer-preview">Choose recipients to preview the count.</div>

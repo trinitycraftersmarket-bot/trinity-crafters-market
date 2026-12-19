@@ -11,7 +11,7 @@
 // restarts).
 // Both sides re-fetch the thread after every send (state rule), and the
 // admin view quietly re-polls while it is on screen.
-import { fnq, uploadChatFile, esc } from './api.js?v=20261219-145';
+import { fnq, uploadChatFile, esc } from './api.js?v=20261219-146';
 
 const stamp = d => d ? new Date(d).toLocaleString() : '';
 const CHAT_KEY = 'market-chat-session';

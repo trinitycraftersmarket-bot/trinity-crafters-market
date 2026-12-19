@@ -5,9 +5,9 @@
 // profile, market dates and recorded payments). Writes go through
 // vendor-profile organizer-save / vendor-save / vendor-payment /
 // vendor-receipt, then the list is re-fetched and re-rendered (§1 rule 1).
-import { api, fn, esc, money, nice } from './api.js?v=20261219-145';
-import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261219-145';
-import { printStatement } from './print.js?v=20261219-145';
+import { api, fn, esc, money, nice } from './api.js?v=20261219-146';
+import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261219-146';
+import { printStatement } from './print.js?v=20261219-146';
 
 let rows = null;          // vendor-list payload for this screen session
 let creditSources = null; // vendor-credit admin-sources: paid records a credit can be issued from
@@ -314,7 +314,11 @@ export function renderVendors(ctx, root) {
   }
   function paySheet(v) {
     const dates = [...(v.dates || [])].sort((a, b) => String(b.date).localeCompare(String(a.date)));
-    const events = [...(ctx.state.admin?.events || [])].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    // §146 (Scott, Dec 19, 2026): admin.events is upcoming-only already;
+    // the manual-entry date list now reads soonest first like every
+    // other selection list. (The vendor's own booking dates above stay
+    // newest-first — that list is their payment history, past included.)
+    const events = [...(ctx.state.admin?.events || [])].sort((a, b) => String(a.date).localeCompare(String(b.date)));
     const today = new Date().toLocaleDateString('en-CA');
     ctx.openSheet(`
       <h3 class="sheet-title">Record payment</h3>
