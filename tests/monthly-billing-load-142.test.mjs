@@ -115,9 +115,9 @@ test('§142 v2: the fetch timeout stays 20s — the failure was server stalls, n
   assert.ok(BILLING.includes('const FETCH_TIMEOUT_MS = 20000;'), 'timeout unchanged');
 });
 
-test('§142: v2 cache stamp is 20261217-144', () => {
-  assert.ok(BILLING.includes('?v=20261217-144'), 'billing.js imports carry the §142 stamp');
-  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261217-144'"), 'version.js carries the §142 stamp');
+test('§142: v2 cache stamp is 20261219-145', () => {
+  assert.ok(BILLING.includes('?v=20261219-145'), 'billing.js imports carry the §142 stamp');
+  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261219-145'"), 'version.js carries the §142 stamp');
 });
 
 // ------------------------------------------------- behavioral harness

@@ -37,12 +37,16 @@ test('eventday cancel sheet: reason required, same server calls as the Attendees
   const src = await read('public/v2/js/eventday.js');
   assert.match(src, /Reason for cancellation \(included in the email\)<textarea name="reason" rows="3" maxlength="2000" required/,
     'the reason is a required field');
-  assert.match(src, /api\('imported-attendance', \{ id: row\.id, state: 'remove', reason \}\)/,
+  // §145 (Dec 19, 2026): the same two calls, now carrying the
+  // invoice-choice prompt fields (invoice_choice_prompt, and
+  // invoice_choice on the call-back) — the endpoints and the reason
+  // are unchanged.
+  assert.match(src, /api\('imported-attendance', \{ id: row\.id, state: 'remove', reason, invoice_choice_prompt: true/,
     'imported rows cancel through imported-attendance remove');
-  assert.match(src, /api\('booking', \{ id: row\.id, status: 'cancelled', reason \}\)/,
+  assert.match(src, /api\('booking', \{ id: row\.id, status: 'cancelled', reason, invoice_choice_prompt: true/,
     'bookings cancel through the booking action');
   const att = await read('public/v2/js/attendees.js');
-  assert.match(att, /api\('booking', \{ id: r\.id, status: 'cancelled', reason \}\)/,
+  assert.match(att, /api\('booking', \{ id: r\.id, status: 'cancelled', reason, invoice_choice_prompt: true/,
     'the Attendees cancel uses the same booking call (parity)');
 });
 
@@ -51,6 +55,9 @@ test('version stamp: 20261204-126', async () => {
   // §127: relaxed from an exact pin to at-least, the §125 style —
   // an exact pin breaks on every later stamp bump; this still
   // proves the §126 stamp landed.
-  const n = Number((v.match(/VERSION = '20261204-(\d+)'/) || [])[1]);
+  // §145: the date half of the stamp moves with the build day, so
+  // match the numeric suffix only — the old '20261204-' prefix pin
+  // went stale the day the stamp's date rolled forward.
+  const n = Number((v.match(/VERSION = '\d{8}-(\d+)'/) || [])[1]);
   assert.ok(n >= 126, 'the §126 stamp (or a later one) is in place');
 });

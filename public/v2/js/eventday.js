@@ -5,10 +5,10 @@
 // that fresh data. This screen never edits a local copy of a row, so what
 // it shows is always what the server has — and it survives a reload,
 // because a reload does the same fetch.
-import { api, esc, money, nice, clock, marketName, isToday } from './api.js?v=20261217-144';
-import { attendeeRows, eventStats } from './data.js?v=20261217-144';
-import { renderSavedFloorPlan } from './floorplan.js?v=20261217-144';
-import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261217-144';
+import { api, esc, money, nice, clock, marketName, isToday } from './api.js?v=20261219-145';
+import { attendeeRows, eventStats } from './data.js?v=20261219-145';
+import { renderSavedFloorPlan } from './floorplan.js?v=20261219-145';
+import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet, invoiceChoiceSheet } from './discipline.js?v=20261219-145';
 
 const INSP_LABEL = { not_inspected: 'Inspection: Pending', approved: 'Inspection: Approved', needs_correction: 'Needs correction', refused: 'Inspection: Refused' };
 const INSP_CLASS = { not_inspected: 'warn', approved: 'ok', needs_correction: 'bad', refused: 'bad' };
@@ -161,12 +161,32 @@ export function renderEventDay(ctx, root, params = {}) {
       <p>These <strong>${rows.length} vendor${rows.length === 1 ? '' : 's'}</strong> have not arrived. Each will be marked as a no-show, their booking for this date cancelled, and emailed that no-show bookings get absolutely no refund. Freed spots will be offered to the waitlist.</p>
       <p class="note">${rows.map(r => esc(r.business || r.name || 'Vendor')).join('<br>')}</p>
       <div class="sheet-actions"><button class="btn" data-sheet-close>Cancel</button><button class="btn danger" id="v2-noshow-send">Mark ${rows.length} no-show${rows.length === 1 ? '' : 's'} & cancel</button></div>`);
-    ctx.sheetEl.querySelector('#v2-noshow-send').onclick = async () => {
+    ctx.sheetEl.querySelector('#v2-noshow-send').onclick = () => {
       ctx.closeSheet();
+      sendNoshows(null);
+    };
+    // §145 (Scott, Dec 19, 2026): if any booking in the batch carries
+    // a live open Stripe invoice, the server answers
+    // needs_invoice_choice first and nothing is marked; the choice
+    // sheet asks once for the whole batch (void all / keep all) and
+    // this runs again with the choice.
+    const sendNoshows = async invoiceChoice => {
       btn.disabled = true;
       btn.textContent = 'Working…';
       try {
-        const v = await api('eventday-noshow-all', { event_id: event.id });
+        const v = await api('eventday-noshow-all', { event_id: event.id, invoice_choice_prompt: true, ...(invoiceChoice ? { invoice_choice: invoiceChoice } : {}) });
+        if (v?.needs_invoice_choice) {
+          btn.disabled = false;
+          btn.textContent = 'Mark All No-Shows & Cancel (' + rows.length + ')';
+          invoiceChoiceSheet(ctx, {
+            bodyHtml: `<p><strong>${v.invoice.count} of these bookings</strong> have <strong>open Stripe invoices totalling ${money(v.invoice.amount_due)}</strong>.</p>`,
+            voidLabel: 'Void the invoices',
+            keepLabel: 'Keep the invoices open',
+            abortLabel: "Don't mark no-shows",
+            onChoice: choice => sendNoshows(choice)
+          });
+          return;
+        }
         await ctx.refreshAdmin();
         draw();
         ctx.toast('Marked ' + v.count + ' no-show(s), cancelled their bookings and emailed ' + v.emailed + '. Waitlist offers sent for the freed spots.');
@@ -219,10 +239,32 @@ export function renderEventDay(ctx, root, params = {}) {
       e.preventDefault();
       const reason = new FormData(e.target).get('reason');
       ctx.closeSheet();
-      mutate(() => row.imported
-        ? api('imported-attendance', { id: row.id, state: 'remove', reason })
-        : api('booking', { id: row.id, status: 'cancelled', reason }),
-        'Vendor cancelled and cancellation email queued.');
+      submitCancel(reason, null);
+    };
+    // §145 (Scott, Dec 19, 2026): same invoice question as the
+    // Attendees cancel — the first call carries invoice_choice_prompt;
+    // a needs_invoice_choice answer means nothing is cancelled yet,
+    // the choice sheet asks void-or-keep, and this runs again with
+    // the choice. No open invoice → the first call completes as the
+    // old mutate() flow did.
+    const submitCancel = async (reason, invoiceChoice) => {
+      const call = () => row.imported
+        ? api('imported-attendance', { id: row.id, state: 'remove', reason, invoice_choice_prompt: true, ...(invoiceChoice ? { invoice_choice: invoiceChoice } : {}) })
+        : api('booking', { id: row.id, status: 'cancelled', reason, invoice_choice_prompt: true, ...(invoiceChoice ? { invoice_choice: invoiceChoice } : {}) });
+      if (invoiceChoice) { mutate(call, 'Vendor cancelled and cancellation email queued.'); return; }
+      try {
+        const out = await call();
+        if (out?.needs_invoice_choice) {
+          invoiceChoiceSheet(ctx, {
+            bodyHtml: `<p><strong>${esc(row.business || row.name || 'Vendor')}</strong> has an <strong>open Stripe invoice for ${money(out.invoice.amount_due)}</strong> on this booking.</p>`,
+            onChoice: choice => submitCancel(reason, choice)
+          });
+          return;
+        }
+        await ctx.refreshAdmin();
+        draw();
+        ctx.toast('Vendor cancelled and cancellation email queued.');
+      } catch (e) { ctx.toast(e.message, true); }
     };
   };
 

@@ -9,12 +9,12 @@
 // (above all a failed / refused inspection) is never overwritten. Same
 // server-is-truth rule: every action is a server call, then a full re-fetch,
 // then a re-render from fresh data.
-import { api, fn, esc, money, nice, clock, marketName } from './api.js?v=20261217-144';
-import { attendeeRows, eventStats } from './data.js?v=20261217-144';
-import { parseAttendeePdf } from './pdfimport.js?v=20261217-144';
-import { printAttendance } from './print.js?v=20261217-144';
-import { imageAllowed, standardizeArea, findVendorSpot, resolvePins, composePlanCanvas, spotIds, spotLabel, spotLegend } from './floorplan.js?v=20261217-144';
-import { warningsFor as discWarningsFor, banFor as discBanFor, warnSheet as discWarnSheet, banSheet as discBanSheet, unbanSheet as discUnbanSheet } from './discipline.js?v=20261217-144';
+import { api, fn, esc, money, nice, clock, marketName } from './api.js?v=20261219-145';
+import { attendeeRows, eventStats } from './data.js?v=20261219-145';
+import { parseAttendeePdf } from './pdfimport.js?v=20261219-145';
+import { printAttendance } from './print.js?v=20261219-145';
+import { imageAllowed, standardizeArea, findVendorSpot, resolvePins, composePlanCanvas, spotIds, spotLabel, spotLegend } from './floorplan.js?v=20261219-145';
+import { warningsFor as discWarningsFor, banFor as discBanFor, warnSheet as discWarnSheet, banSheet as discBanSheet, unbanSheet as discUnbanSheet, invoiceChoiceSheet as discInvoiceChoiceSheet } from './discipline.js?v=20261219-145';
 
 const INSP_LABEL = { not_inspected: 'Inspection: Pending', approved: 'Inspection: Approved', needs_correction: 'Needs correction', refused: 'Inspection: Refused' };
 const INSP_PRINT = { not_inspected: 'Not inspected', approved: 'Approved', needs_correction: 'Needs correction', refused: 'Refused' };
@@ -323,11 +323,34 @@ export function renderAttendees(ctx, root, params = {}) {
       e.preventDefault();
       const reason = new FormData(e.target).get('reason');
       ctx.closeSheet();
-      mutate(() => r.imported
-        ? api('imported-attendance', { id: r.id, state: 'remove', reason })
-        : api('booking', { id: r.id, status: 'cancelled', reason }),
-        'Vendor cancelled and cancellation email queued.');
+      submitCancel(r, reason, null);
     };
+  }
+  // §145 (Scott, Dec 19, 2026): the cancel asks about a live open
+  // Stripe invoice before it lands. The first call carries
+  // invoice_choice_prompt; when the server answers
+  // needs_invoice_choice, NOTHING has been cancelled — the shared
+  // choice sheet asks void-or-keep and this runs again with the
+  // choice. With no open invoice the first call simply completes,
+  // exactly as the old mutate() flow did (refresh, redraw, toast).
+  async function submitCancel(r, reason, invoiceChoice) {
+    const call = () => r.imported
+      ? api('imported-attendance', { id: r.id, state: 'remove', reason, invoice_choice_prompt: true, ...(invoiceChoice ? { invoice_choice: invoiceChoice } : {}) })
+      : api('booking', { id: r.id, status: 'cancelled', reason, invoice_choice_prompt: true, ...(invoiceChoice ? { invoice_choice: invoiceChoice } : {}) });
+    if (invoiceChoice) { mutate(call, 'Vendor cancelled and cancellation email queued.'); return; }
+    try {
+      const out = await call();
+      if (out?.needs_invoice_choice) {
+        discInvoiceChoiceSheet(ctx, {
+          bodyHtml: `<p><strong>${esc(r.business || r.name || 'Vendor')}</strong> has an <strong>open Stripe invoice for ${money(out.invoice.amount_due)}</strong> on this booking.</p>`,
+          onChoice: choice => submitCancel(r, reason, choice)
+        });
+        return;
+      }
+      await ctx.refreshAdmin();
+      draw();
+      ctx.toast('Vendor cancelled and cancellation email queued.');
+    } catch (e) { ctx.toast(e.message, true); }
   }
   function featuredSheet(r) {
     const brand = loc?.market_name || event.title || 'Trinity Crafters Market';

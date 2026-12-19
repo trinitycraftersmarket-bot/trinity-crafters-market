@@ -214,6 +214,38 @@ export async function voidStripeInvoiceOnCancel(sql,actor,invoiceId,detail={}){
  return result;
 }
 
+// §145 (Scott, Dec 19, 2026): on an ORGANIZER's interactive cancel the
+// app no longer voids automatically — it asks first ("Void the open
+// Stripe invoice, or keep it open?", Void preselected). fetchOpenStripeInvoice
+// is the prompt gate: only a live 'open' invoice (sent, unpaid, still
+// payable) earns the question. Paid, void, draft, uncollectible,
+// missing and unreachable all return null and the caller falls through
+// to the §138 behavior, so the prompt can never block or strand a
+// cancellation. Only clients that opt in (invoice_choice_prompt) ever
+// see the question; everyone else keeps the §138 void.
+export async function fetchOpenStripeInvoice(invoiceId){
+ if(!invoiceId||!/^in_/i.test(String(invoiceId)))return null;
+ const inv=await fetchStripeInvoice(invoiceId);
+ if(!inv||inv.status!=='open')return null;
+ return {id:invoiceId,status:inv.status,amount_due:Number(inv.amount_due||0),currency:inv.currency||'usd'};
+}
+
+// The 'keep' half of the §145 choice: the invoice stays open and
+// payable in Stripe (the vendor still owes the money) and the decision
+// lands in market.audit — who kept it, when (the audit row's own
+// timestamp), which booking and which invoice. Like the void wrapper,
+// it never throws back into the cancellation. A kept invoice is never
+// voided by any later sweep: no sweep voids a cancelled booking's
+// invoice (the maintenance auto-cancels only touch live held bookings,
+// and the monthly refresh only touches vendor_invoices rows), and a
+// late payment on it settles as a no-op for the cancelled booking in
+// settleStripeInvoicePaid, leaving reconciliation to Scott in Stripe.
+export async function keepStripeInvoiceOnCancel(sql,actor,invoiceId,detail={}){
+ if(!invoiceId||!/^in_/i.test(String(invoiceId)))return null;
+ try{await audit(sql,actor,'stripe invoice kept open on cancel',{...detail,stripe_invoice_id:invoiceId,choice:'keep'});}catch{}
+ return {kept:true};
+}
+
 // §144 (Scott, Dec 17, 2026): after a monthly bill's total changes
 // underneath an already-sent Stripe invoice — the automatic late fee
 // landing, an exemption clearing it, or a fee being voided — the

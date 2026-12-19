@@ -7,7 +7,7 @@
 // keys the server enforces with — so a warning shows on the vendor's
 // card at EVERY event, with its why. A ban cancels the vendor's
 // future bookings with NO refunds; unban lifts the ban only.
-import { api, esc, nice } from './api.js?v=20261217-144';
+import { api, esc, money, nice } from './api.js?v=20261219-145';
 
 const cleanEmail = s => String(s || '').replace(/,+\s*$/, '').trim().toLowerCase();
 const digits = s => String(s || '').replace(/\D/g, '');
@@ -60,12 +60,52 @@ export function banSheet(ctx, r, { refresh } = {}) {
     e.preventDefault();
     const reason = new FormData(e.target).get('reason');
     ctx.closeSheet();
+    submitBan(reason, null);
+  };
+  // §145 (Scott, Dec 19, 2026): if any booking this ban will cancel
+  // carries a live open Stripe invoice, the server answers
+  // needs_invoice_choice first; the choice sheet asks once for the
+  // whole ban and this call runs again with the choice.
+  async function submitBan(reason, invoiceChoice) {
     try {
-      const out = await api('ban-vendor', { id: r.id, imported: r.imported, reason });
+      const out = await api('ban-vendor', { id: r.id, imported: r.imported, reason, invoice_choice_prompt: true, ...(invoiceChoice ? { invoice_choice: invoiceChoice } : {}) });
+      if (out?.needs_invoice_choice) {
+        invoiceChoiceSheet(ctx, {
+          bodyHtml: `<p><strong>${esc(r.business || r.name || 'Vendor')}</strong> has <strong>${out.invoice.count} open Stripe invoice${out.invoice.count === 1 ? '' : 's'} totalling ${money(out.invoice.amount_due)}</strong> on the future bookings this ban will cancel.</p>`,
+          voidLabel: 'Void the invoices',
+          keepLabel: 'Keep the invoices open',
+          abortLabel: "Don't ban",
+          onChoice: choice => submitBan(reason, choice)
+        });
+        return;
+      }
       if (refresh) await refresh();
       ctx.toast('Vendor banned' + (out.emailed ? ' and emailed' : ' (no valid email on file)') + '. ' + out.cancelled + ' future booking' + (out.cancelled === 1 ? '' : 's') + ' cancelled, no refunds.');
     } catch (err) { ctx.toast(err.message, true); }
-  };
+  }
+}
+
+// §145 (Scott, Dec 19, 2026): the cancel-time invoice question, shared
+// by every interactive organizer cancel (booking cancel, imported
+// remove, mass no-show, ban). When the server answers
+// needs_invoice_choice, NOTHING has been cancelled yet — this sheet
+// asks the one question, "Void the open Stripe invoice, or keep it
+// open?", with Void first, biggest and danger-styled (the preselected
+// default), and onChoice re-runs the caller's cancel with the choice.
+// Closing the sheet without choosing cancels nothing.
+export function invoiceChoiceSheet(ctx, { bodyHtml, voidLabel = 'Void the invoice', keepLabel = 'Keep the invoice open', abortLabel = "Don't cancel", onChoice }) {
+  ctx.openSheet(`
+    <h3 class="sheet-title">Open Stripe invoice</h3>
+    ${bodyHtml}
+    <p><strong>The cancellation has NOT happened yet.</strong> It goes ahead either way — your choice is only about the invoice:</p>
+    <div class="sheet-actions stack">
+      <button class="btn danger big" id="v2-inv-choice-void">${esc(voidLabel)}</button>
+      <button class="btn big" id="v2-inv-choice-keep">${esc(keepLabel)}</button>
+      <button class="btn" data-sheet-close>${esc(abortLabel)}</button>
+    </div>
+    <p class="note"><strong>Void</strong> (the usual choice) cancels the invoice in Stripe so it can never be paid. <strong>Keep it open</strong> only when the vendor still owes this money — the invoice stays payable in Stripe, and your choice is written to the audit log.</p>`);
+  ctx.sheetEl.querySelector('#v2-inv-choice-void').onclick = () => { ctx.closeSheet(); onChoice('void'); };
+  ctx.sheetEl.querySelector('#v2-inv-choice-keep').onclick = () => { ctx.closeSheet(); onChoice('keep'); };
 }
 
 export function unbanSheet(ctx, r, ban, { refresh } = {}) {

@@ -298,6 +298,8 @@ button.stat-btn:active{transform:scale(.99)}
 @media (prefers-reduced-motion: reduce){ .sheet{animation:none} }
 .sheet-title{font-family:Georgia,serif;font-size:20px;margin:0 0 8px}
 .sheet-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:6px}
+.sheet-actions.stack{flex-direction:column;align-items:stretch}
+.btn.big{min-height:58px;font-size:16.5px;width:100%}
 .sheet-menu{margin:6px -6px 0}
 .sheet-menu .menu-item{border-top:1px solid var(--border)}
 .sheet-menu .menu-item:first-child{border-top:none}

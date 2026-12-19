@@ -16,6 +16,16 @@
 // re-approved and its invoice can still settle (settleStripeInvoicePaid
 // accepts 'expired').
 //
+// §145 (Scott, Dec 19, 2026) supersedes the interactive half of this:
+// an ORGANIZER cancelling interactively (booking action, imported
+// remove, mass no-show, ban) is now ASKED about a live open invoice
+// first — void (the default) or keep it open (audited 'stripe invoice
+// kept open on cancel'). The pins below cover the §145 wiring: the
+// void still runs whenever the choice is void or absent, and the
+// automated paths (24h auto-cancel, monthly auto-cancel) plus the
+// monthly-invoice cancels still void unconditionally, exactly as
+// §138 built them.
+//
 // Behavioral tests stub fetch at the Stripe API boundary and run the
 // real server/stripe.mjs against PGlite, like §137.
 import test from 'node:test';
@@ -55,12 +65,14 @@ test('void-on-cancel is wired at every cancellation point', () => {
 
   const api = read('netlify/functions/api.mjs');
   assert.ok(api.includes('voidStripeInvoiceOnCancel'), 'api.mjs imports the void-on-cancel helper');
-  assert.ok(api.includes("if(p.status==='cancelled')await voidStripeInvoiceOnCancel(sql,u,cancelStripeRef,{id:p.id});"),
-    'the booking action voids the invoice when a booking is cancelled');
+  assert.ok(api.includes("if(cancelInvoiceChoice==='keep')await keepStripeInvoiceOnCancel(sql,u,cancelStripeRef,{id:p.id});else await voidStripeInvoiceOnCancel(sql,u,cancelStripeRef,{id:p.id});"),
+    'the booking action voids the invoice when a booking is cancelled (§145: unless the organizer chose keep)');
   assert.ok(api.includes('cancelStripeRef=x.stripe_invoice_id||null;'),
     'the imported-attendance remove captures the Stripe invoice id');
-  assert.ok(api.includes('await voidStripeInvoiceOnCancel(sql,u,cancelStripeRef,{id:p.id,imported:true});'),
-    'the imported-attendance remove voids the invoice after cancelling');
+  assert.ok(api.includes("if(invoiceChoice==='keep')await keepStripeInvoiceOnCancel(sql,u,cancelStripeRef,{id:p.id,imported:true});"),
+    'the imported-attendance remove keeps the invoice when the organizer chose keep (§145)');
+  assert.ok(api.includes('else await voidStripeInvoiceOnCancel(sql,u,cancelStripeRef,{id:p.id,imported:true});'),
+    'the imported-attendance remove voids the invoice after cancelling (§145: the default choice)');
   assert.ok(api.includes('await voidStripeInvoiceOnCancel(sql,u,v.invoice_reference,{id:v.id,no_show:true});'),
     'the mass no-show cancel voids held bookings\u2019 invoices');
   assert.ok(api.includes('await voidStripeInvoiceOnCancel(sql,u,r.invoice,{id:r.id,'),

@@ -183,8 +183,8 @@ test('monthly send + resend (fetch stubbed): first send stores the id, resend vo
   }
 });
 
-test('v2 cache stamp is 20261217-144 across the billing screen imports', () => {
+test('v2 cache stamp is 20261219-145 across the billing screen imports', () => {
   const b = read('public/v2/js/billing.js');
-  assert.ok(b.includes('?v=20261217-144'), 'billing.js imports carry the current stamp (§139 set 20261217-139; bumped by each later §)');
+  assert.ok(b.includes('?v=20261219-145'), 'billing.js imports carry the current stamp (§139 set 20261217-139; bumped by each later §)');
   assert.ok(!b.includes('20261217-137'), 'no stale §137 stamp remains in billing.js');
 });

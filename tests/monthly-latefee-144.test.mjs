@@ -103,8 +103,8 @@ test('§144: the v2 bill card — fee state line, Paid cash / Exempt / Void butt
   assert.ok(BILLING.includes('Waived — the automatic $10 fee'), 'fee state: waived');
   assert.ok(BILLING.includes('None yet — a $10 fee is added automatically on the 4th'), 'fee state: none yet, with the rule');
   assert.ok(BILLING.includes('promised_pay_date: promised'), 'the exempt sheet can carry a promised pay date');
-  assert.ok(BILLING.includes('?v=20261217-144'), 'billing.js carries the §144 cache stamp');
-  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261217-144'"), 'version.js carries the §144 stamp');
+  assert.ok(BILLING.includes('?v=20261219-145'), 'billing.js carries the §144 cache stamp');
+  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261219-145'"), 'version.js carries the §144 stamp');
 });
 
 test('§144: classic parity — the same three buttons and fee line on the classic card', () => {

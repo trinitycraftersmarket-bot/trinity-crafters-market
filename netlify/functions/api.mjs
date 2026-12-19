@@ -14,7 +14,7 @@ import {vendorPaymentHistory,recordManualPayment,ensureVendorPaymentColumns} fro
 import {logTumblerCredits,fixTumblerCreditEntries,addSeptemberTumblerCredits,addSeptember19TumblerCredit,topUpSeptemberTumblerCredits,logTumblerMade,deleteTumblerMade,listTumblerMade} from '../../server/tumbler-credit.mjs';
 import {pickAreaAttachment,allAreaAttachments,blockedRecipients} from '../../server/floorplan-mail.mjs';
 import {statementRateCents,marketForLocation,markFreeDays,buildStatementPdfBase64,statementFileName,statementEmailKey,freeDayVendor,bommeLeeStatementRows,regularYearRows2026} from '../../server/statements.mjs';
-import {stripeConfigured,stripeRequest,createAndSendStripeInvoice,createAndSendStripeInvoiceImported,voidStripeInvoiceForWaitlist,voidStripeInvoiceOnCancel,fetchStripeInvoice,settleStripeInvoicePaid,verifyStripeSignature,resendStripeInvoice,SEASTIDE_NOTE} from '../../server/stripe.mjs';
+import {stripeConfigured,stripeRequest,createAndSendStripeInvoice,createAndSendStripeInvoiceImported,voidStripeInvoiceForWaitlist,voidStripeInvoiceOnCancel,fetchOpenStripeInvoice,keepStripeInvoiceOnCancel,fetchStripeInvoice,settleStripeInvoicePaid,verifyStripeSignature,resendStripeInvoice,SEASTIDE_NOTE} from '../../server/stripe.mjs';
 import {ensureCompColumns,markBookingUnpaid,markComped,undoComp} from '../../server/payment-state.mjs';
 const json=(v,status=200)=>new Response(JSON.stringify(v),{status,headers:{'Content-Type':'application/json','Cache-Control':'no-store'}});
 const required=(s,n,max=200)=>{if(typeof s!=='string'||!s.trim()||s.length>max)throw Error('Please check '+n);return s.trim();};
@@ -1663,7 +1663,21 @@ trinitycraftersmarket@gmail.com`;
   if(!p.id||!['checked_in','no_show','clear','remove'].includes(p.state))throw Error('Choose an attendance status.');
   if(p.state==='remove'){
    const reason=required(String(p.reason||''),'the cancellation reason',2000);
-   // §138: void the record's Stripe invoice after the cancel commits.
+   // §145 (Scott, Dec 19, 2026): an organizer cancelling interactively
+   // chooses what happens to an OPEN Stripe invoice — the client asks
+   // first (invoice_choice_prompt) and, when the record's invoice is
+   // live in Stripe, this call answers needs_invoice_choice WITHOUT
+   // changing anything; the client shows the question and calls back
+   // with invoice_choice 'void' (the default) or 'keep'. No prompt
+   // flag (older clients) or no open invoice → the §138 void stands.
+   const invoiceChoice=p.invoice_choice==='keep'?'keep':(p.invoice_choice==='void'?'void':null);
+   if(p.invoice_choice_prompt===true&&!invoiceChoice){
+    const [pre]=await sql`select stripe_invoice_id from market.imported_attendees where id=${p.id}`;
+    const open=pre?await fetchOpenStripeInvoice(pre.stripe_invoice_id):null;
+    if(open)return json({ok:false,needs_invoice_choice:true,invoice:open});
+   }
+   // §138: void the record's Stripe invoice after the cancel commits
+   // (§145: only when the organizer's choice is void, the default).
    let cancelStripeRef=null;
    await sql.begin(async tx=>{
     const [x]=await tx`select i.id,i.name,i.business,i.email,i.stripe_invoice_id,e.date,e.title,l.name location,l.market_name from market.imported_attendees i join market.events e on e.id=i.event_id join market.locations l on l.id=e.location_id where i.id=${p.id} for update`;if(!x)throw Error('Imported attendee not found.');
@@ -1674,7 +1688,8 @@ trinitycraftersmarket@gmail.com`;
     if(email)await queue(tx,email,'Vendor booking cancelled — '+day,`Hi ${x.name||'Vendor'},\n\nThis confirms that your vendor booking for ${day} at ${x.market_name||x.title||'Trinity Crafters Market'} has been cancelled.\n\nCancellation reason: ${reason}\n\nThis cancellation email confirms that the booth has been released. It does not by itself issue a refund or credit.\n\nIf you have questions, reply to this email or contact trinitycraftersmarket@gmail.com.\n\nThank you,\nTrinity Crafters Market`);
     await audit(tx,u,'cancel imported attendee',{id:p.id,reason,email});
    });
-   await voidStripeInvoiceOnCancel(sql,u,cancelStripeRef,{id:p.id,imported:true});
+   if(invoiceChoice==='keep')await keepStripeInvoiceOnCancel(sql,u,cancelStripeRef,{id:p.id,imported:true});
+   else await voidStripeInvoiceOnCancel(sql,u,cancelStripeRef,{id:p.id,imported:true});
    await flushMail();return json({ok:true});
   }
   const state=p.state==='clear'?'not_marked':p.state;
@@ -1910,13 +1925,28 @@ trinitycraftersmarket@gmail.com`;
  let couponPaid=false;
  // §138: the cancelled booking's Stripe invoice reference, captured
  // inside the transaction and voided after it commits (voiding never
- // blocks the cancellation — see voidStripeInvoiceOnCancel).
+ // blocks the cancellation — see voidStripeInvoiceOnCancel). §145:
+ // an organizer who chose 'keep' at the prompt skips the void — see
+ // the needs_invoice_choice gate above and keepStripeInvoiceOnCancel.
  let cancelStripeRef=null;
  if(p.status==='waitlist'){
   required(p.reason,'the wait-list reason',2000);
   const [pre]=await sql`select status,invoice_reference from market.bookings where id=${p.id}`;if(!pre)throw Error('Booking not found.');
   if(!['pending','approved','held','expired'].includes(pre.status))throw Error('Refresh the dashboard; this booking cannot be moved to the wait-list.');
   if(pre.status==='held'&&pre.invoice_reference)await voidStripeInvoiceForWaitlist(pre.invoice_reference);
+ }
+ // §145 (Scott, Dec 19, 2026): an organizer cancelling interactively
+ // chooses what happens to an OPEN Stripe invoice — the client asks
+ // first (invoice_choice_prompt) and, when the booking's invoice is
+ // live in Stripe, this call answers needs_invoice_choice WITHOUT
+ // changing anything; the client shows the question and calls back
+ // with invoice_choice 'void' (the default) or 'keep'. No prompt
+ // flag (older clients) or no open invoice → the §138 void stands.
+ const cancelInvoiceChoice=p.invoice_choice==='keep'?'keep':(p.invoice_choice==='void'?'void':null);
+ if(p.status==='cancelled'&&p.invoice_choice_prompt===true&&!cancelInvoiceChoice){
+  const [preCancel]=await sql`select invoice_reference from market.bookings where id=${p.id}`;
+  const open=preCancel?await fetchOpenStripeInvoice(preCancel.invoice_reference):null;
+  if(open)return json({ok:false,needs_invoice_choice:true,invoice:open});
  }
  await sql.begin(async tx=>{await tx`select pg_advisory_xact_lock(708821)`;await expire(tx);await ensureWaitlistSchema(tx);
  const [b]=await tx`select b.*,a.category_id,a.user_id,a.email,a.phone,a.name,a.business,c.vendor_limit from market.bookings b join market.applications a on a.id=b.application_id join market.categories c on c.id=a.category_id where b.id=${p.id}`;if(!b)throw Error('Booking not found.');
@@ -1955,7 +1985,7 @@ trinitycraftersmarket@gmail.com`;
  if(['approved','declined'].includes(p.status)){const [event]=await tx`select e.date,l.name location,l.address,l.market_name,e.title from market.events e join market.locations l on l.id=e.location_id where e.id=${b.event_id}`;const mail=decisionEmail({...b,status:p.status},event,p.reason?.trim()||'');await queue(tx,b.email,mail.subject,mail.body);if(p.status==='approved'){const day=marketDateLabel(event.date),link=(process.env.SITE_URL||'https://trinitylutzmarkets.com')+'/#account';await queue(tx,b.email,'Online check-in is ready — Trinity Crafters Market',`Hi ${b.name},\n\nYour vendor application for ${day} has been approved. Online check-in is now available.\n\nPlease sign in and choose your planned setup arrival time:\n${link}\n\nCompleting online check-in ahead of the market helps us make setup faster and keeps your arrival information on your vendor record.\n\nMarket: ${day}\nLocation: ${event.location}\n${event.address||''}\n\nThank you,\nTrinity Crafters Market\ntrinitycraftersmarket@gmail.com`);await audit(tx,u,'online check-in invitation queued',{id:b.id,event_id:b.event_id,email:b.email});}}
  if(p.status==='cancelled'){cancelStripeRef=b.invoice_reference||null;const [event]=await tx`select e.date,e.title,l.name location,l.market_name from market.events e join market.locations l on l.id=e.location_id where e.id=${b.event_id}`;const day=marketDateLabel(event.date),reason=p.reason.trim();await queue(tx,b.email,'Vendor booking cancelled — '+day,`Hi ${b.name||'Vendor'},\n\nThis confirms that your vendor booking for ${day} at ${event.market_name||event.title||'Trinity Crafters Market'} has been cancelled.\n\nCancellation reason: ${reason}\n\nThis cancellation email confirms that the booth has been released. It does not by itself issue a refund or credit.\n\nIf you have questions, reply to this email or contact trinitycraftersmarket@gmail.com.\n\nThank you,\nTrinity Crafters Market`);await scanWaitlist(tx,b.event_id,{space:b.space,actor:u});}
  if(p.status==='waitlist'){const [event]=await tx`select e.date,e.title,l.name location,l.market_name from market.events e join market.locations l on l.id=e.location_id where e.id=${b.event_id}`;const day=marketDateLabel(event.date),reason=p.reason.trim();await queue(tx,b.email,'Moved to the wait-list — '+day,`Hi ${b.name||'Vendor'},\n\nYour vendor request for ${day} at ${event.market_name||event.title||'Trinity Crafters Market'} has been moved to the wait-list.\n\nReason: ${reason}\n\nYour booth is not reserved while you are on the wait-list. If a space becomes available, we will contact you. If you previously received an unpaid invoice for this date, please do not pay it while you are on the wait-list.\n\nIf you have questions, reply to this email or contact trinitycraftersmarket@gmail.com.\n\nThank you,\nTrinity Crafters Market`);}
- });if(['approved','declined','cancelled','waitlist'].includes(p.status))await flushMail();if(p.status==='cancelled')await voidStripeInvoiceOnCancel(sql,u,cancelStripeRef,{id:p.id});if(p.status==='approved'&&!couponPaid&&stripeConfigured()){try{const invoice=await createAndSendStripeInvoice(sql,u,p.id);return json({ok:true,invoice_id:invoice.id,invoiced:true});}catch(e){await audit(sql,u,'stripe invoice failed',{id:p.id,error:String(e.message||e).slice(0,500)});return json({ok:true,approved:true,invoice_error:String(e.message||e)});}}return json({ok:true});
+ });if(['approved','declined','cancelled','waitlist'].includes(p.status))await flushMail();if(p.status==='cancelled'){if(cancelInvoiceChoice==='keep')await keepStripeInvoiceOnCancel(sql,u,cancelStripeRef,{id:p.id});else await voidStripeInvoiceOnCancel(sql,u,cancelStripeRef,{id:p.id});}if(p.status==='approved'&&!couponPaid&&stripeConfigured()){try{const invoice=await createAndSendStripeInvoice(sql,u,p.id);return json({ok:true,invoice_id:invoice.id,invoiced:true});}catch(e){await audit(sql,u,'stripe invoice failed',{id:p.id,error:String(e.message||e).slice(0,500)});return json({ok:true,approved:true,invoice_error:String(e.message||e)});}}return json({ok:true});
  }
  if(action==='stripe-invoice'){
   if(!u.admin)return json({error:'Organizer access only'},403);
@@ -2059,6 +2089,16 @@ trinitycraftersmarket@gmail.com`;
   const day=marketDateLabel(event.date),market=event.market_name||event.title||'Trinity Crafters Market',subject='Cancelled for no-show \u2014 '+market+' \u2014 '+day;
   const regular=await sql`select b.id,b.space,b.invoice_reference,a.name,a.email from market.bookings b join market.applications a on a.id=b.application_id where b.event_id=${p.event_id} and b.status in ('approved','held','paid') and not coalesce(b.checked_in,false) and not coalesce(b.no_show,false)`;
   const imported=await sql`select i.id,i.space,i.name,i.email from market.imported_attendees i where i.event_id=${p.event_id} and not i.cancelled and i.payment_status='paid' and coalesce(i.attendance_state,'') not in ('checked_in','no_show')`;
+  // §145 (Scott, Dec 19, 2026): the mass no-show is an organizer's
+  // interactive cancel too — when any booking it is about to cancel
+  // carries a live OPEN Stripe invoice, the client asks ONCE for the
+  // whole batch (void all / keep all) before anything changes.
+  const noshowInvoiceChoice=p.invoice_choice==='keep'?'keep':(p.invoice_choice==='void'?'void':null);
+  if(p.invoice_choice_prompt===true&&!noshowInvoiceChoice){
+   const opens=[];
+   for(const v of regular){const open=await fetchOpenStripeInvoice(v.invoice_reference);if(open)opens.push(open);}
+   if(opens.length)return json({ok:false,needs_invoice_choice:true,invoice:{count:opens.length,amount_due:opens.reduce((s,o)=>s+Number(o.amount_due||0),0),currency:'usd'}});
+  }
   let emailed=0;
   await sql.begin(async tx=>{
    await tx`select pg_advisory_xact_lock(708821)`;
@@ -2073,8 +2113,9 @@ trinitycraftersmarket@gmail.com`;
   // §138: void the no-show-cancelled bookings' Stripe invoices (held
   // ones are still payable until voided). The imported rows here are
   // payment_status='paid' by construction — their invoices already
-  // settled, so there is nothing live to void for them.
-  for(const v of regular)await voidStripeInvoiceOnCancel(sql,u,v.invoice_reference,{id:v.id,no_show:true});
+  // settled, so there is nothing live to void for them. §145: the
+  // organizer's batch choice applies instead when it was 'keep'.
+  for(const v of regular){if(noshowInvoiceChoice==='keep')await keepStripeInvoiceOnCancel(sql,u,v.invoice_reference,{id:v.id,no_show:true});else await voidStripeInvoiceOnCancel(sql,u,v.invoice_reference,{id:v.id,no_show:true});}
   await flushMail();
   return json({ok:true,count:regular.length+imported.length,emailed});
  }
@@ -2153,6 +2194,21 @@ Trinity Crafters Market Management`);
  const validEmail=/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
  const emailKey=email.toLowerCase(),phoneKey=normalizePhone(v.phone);
  let outcome;
+ // §145 (Scott, Dec 19, 2026): the ban is an organizer's interactive
+ // cancel too — when any future booking/record it is about to cancel
+ // carries a live OPEN Stripe invoice, the client asks ONCE for the
+ // whole ban (void all / keep all) before anything changes. The
+ // pre-check repeats the transaction's own identity matching below;
+ // the choice itself is applied to banVoidRefs, the authoritative
+ // in-transaction set.
+ const banInvoiceChoice=p.invoice_choice==='keep'?'keep':(p.invoice_choice==='void'?'void':null);
+ if(p.invoice_choice_prompt===true&&!banInvoiceChoice){
+  const preBookings=await sql`select b.invoice_reference from market.bookings b join market.applications a on a.id=b.application_id join market.events e on e.id=b.event_id where e.date>current_date and b.status in ('approved','held','paid') and ((${v.vendor_id} is not null and a.vendor_id=${v.vendor_id}) or (${v.user_id} is not null and a.user_id=${v.user_id}) or lower(trim(both ' ,' from a.email))=${emailKey})`;
+  const preImps=await sql`select i.stripe_invoice_id from market.imported_attendees i join market.events e on e.id=i.event_id where e.date>current_date and not coalesce(i.cancelled,false) and ((${v.vendor_id} is not null and i.vendor_id=${v.vendor_id}) or lower(trim(both ' ,' from i.email))=${emailKey})`;
+  const opens=[];
+  for(const r of [...preBookings.map(b=>b.invoice_reference),...preImps.map(i=>i.stripe_invoice_id)]){const open=await fetchOpenStripeInvoice(r);if(open)opens.push(open);}
+  if(opens.length)return json({ok:false,needs_invoice_choice:true,invoice:{count:opens.length,amount_due:opens.reduce((s,o)=>s+Number(o.amount_due||0),0),currency:'usd'}});
+ }
  // §138: Stripe invoices of the bookings/imported records this ban is
  // about to cancel, voided after the transaction commits.
  let banVoidRefs=[];
@@ -2174,7 +2230,7 @@ Trinity Crafters Market Management`);
   await audit(tx,u,'ban vendor (attendees)',{ban_id:ban.id,source:imported?'imported':'booking',record_id:v.id,event_id:v.event_id,cancelled_bookings:bookings.length,cancelled_imported:imps.length,emailed:validEmail});
   outcome={cancelled:cancelledCount,emailed:validEmail};
  });
- for(const r of banVoidRefs)await voidStripeInvoiceOnCancel(sql,u,r.invoice,{id:r.id,...(r.imported?{imported:true}:{}),reason:'vendor banned'});
+ for(const r of banVoidRefs){if(banInvoiceChoice==='keep')await keepStripeInvoiceOnCancel(sql,u,r.invoice,{id:r.id,...(r.imported?{imported:true}:{}),reason:'vendor banned'});else await voidStripeInvoiceOnCancel(sql,u,r.invoice,{id:r.id,...(r.imported?{imported:true}:{}),reason:'vendor banned'});}
  await flushMail();
  return json({ok:true,...outcome});
  }
