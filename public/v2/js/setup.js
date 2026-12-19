@@ -6,10 +6,10 @@
 // in the shared sheet system, every mutation re-fetches, and a save only
 // ever sends the fields it means to change (§5 R-7: the event-capacity
 // floor now bites only when capacity is actually reduced, server-side).
-import { api, esc, money, nice, niceShort, clock, getToken } from './api.js?v=20261219-146';
-import { standardizeArea, findVendorSpot, spotLabel } from './floorplan.js?v=20261219-146';
-import { vendorIdentityKey, normalizeSpace } from './data.js?v=20261219-146';
-import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261219-146';
+import { api, esc, money, nice, niceShort, clock, getToken } from './api.js?v=20261219-147';
+import { standardizeArea, findVendorSpot, spotLabel } from './floorplan.js?v=20261219-147';
+import { vendorIdentityKey, normalizeSpace } from './data.js?v=20261219-147';
+import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261219-147';
 
 const stamp = v => v ? new Date(v).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
 const intOr = (v, f) => { const n = parseInt(v, 10); return Number.isInteger(n) && n >= 0 ? n : f; };
@@ -641,7 +641,13 @@ export function renderTools(ctx, root) {
     catch (e) { host.innerHTML = `<div class="card empty-card"><p><strong>Organizer tools couldn't load.</strong></p><p class="muted">${esc(e.message)}</p></div>`; return; }
     const problemMail = (d.mail || []).filter(m => m.error || !m.sent_at);
     host.innerHTML = `
-      <h3 class="section-title first">Email needing attention <span class="status ${problemMail.length ? 'warn' : 'ok'}">${problemMail.length}</span></h3>
+      <h3 class="section-title first">Export contacts <span class="status neutral">CSV</span></h3>
+      <div class="card content-card">
+        <p class="note">Download every market contact with an email address — vendor accounts, applications, imported attendees, shopper RSVPs, the waitlist and website chat visitors — one row per email, duplicates removed, richest record kept. Columns: name, email, phone, source, most recent market. Ready to upload to the travel CRM.</p>
+        <div class="vendor-actions"><button class="btn small" id="su-export-contacts">Export contacts (CSV)</button></div>
+        <p class="note" id="su-export-note"></p>
+      </div>
+      <h3 class="section-title">Email needing attention <span class="status ${problemMail.length ? 'warn' : 'ok'}">${problemMail.length}</span></h3>
       <div class="vendor-list">${problemMail.map(m => `
         <article class="card vendor">
           <div class="vendor-top"><div><h3>${esc(m.subject || '(no subject)')}</h3>
@@ -664,6 +670,27 @@ export function renderTools(ctx, root) {
         load();
       } catch (e) { ctx.toast(e.message, true); }
     });
+    // §147: same Blob download pattern as the Expenses CSV export —
+    // the file is built server-side (organizer-only endpoint) and the
+    // browser just saves it, which works in the Android app shell too.
+    const exportBtn = host.querySelector('#su-export-contacts');
+    if (exportBtn) exportBtn.onclick = async () => {
+      exportBtn.disabled = true;
+      try {
+        const out = await toolsCall('export-contacts');
+        const blob = new Blob(['\ufeff' + (out.csv || '')], { type: 'text/csv;charset=utf-8' });
+        const anchor = document.createElement('a');
+        anchor.href = URL.createObjectURL(blob);
+        anchor.download = 'trinity-market-contacts-' + new Date().toISOString().slice(0, 10) + '.csv';
+        anchor.click();
+        setTimeout(() => URL.revokeObjectURL(anchor.href), 1500);
+        const skipped = (out.skipped_no_email || 0) + (out.skipped_invalid_email || 0);
+        const note = host.querySelector('#su-export-note');
+        if (note) note.textContent = 'Exported ' + (out.count || 0) + ' contacts.' + (skipped ? ' ' + skipped + ' record' + (skipped === 1 ? '' : 's') + ' had no usable email and were left out.' : '');
+        ctx.toast('Contacts exported.');
+      } catch (e) { ctx.toast(e.message, true); }
+      exportBtn.disabled = false;
+    };
   };
   load();
 }
