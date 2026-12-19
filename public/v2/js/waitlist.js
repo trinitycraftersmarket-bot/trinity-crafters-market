@@ -4,8 +4,8 @@
 // "Offer anyway" override. Ported from the legacy waitlistPanel(): same
 // payload fields (applications + waitlistOffers + counts), same actions
 // (waitlist-offer, booking approve). Mutations re-fetch, then re-render.
-import { api, esc, nice, niceShort } from './api.js?v=20261219-147';
-import { normalizeSpace } from './data.js?v=20261219-147';
+import { api, esc, nice, niceShort } from './api.js?v=20261219-148';
+import { normalizeSpace } from './data.js?v=20261219-148';
 
 let view = { eventId: '', space: '' };
 

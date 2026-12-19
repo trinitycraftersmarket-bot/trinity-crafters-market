@@ -5,9 +5,9 @@
 // from fresh server payloads (mine / move-requests mine / vendor-credit
 // mine / public / vendor-profile get), and every mutation re-fetches
 // before re-rendering — no optimistic local copies.
-import { api, fn, esc, nice, money } from './api.js?v=20261219-147';
-import { renderVendorFloorPlan } from './floorplan.js?v=20261219-147';
-import { printStatement } from './print.js?v=20261219-147';
+import { api, fn, esc, nice, money } from './api.js?v=20261219-148';
+import { renderVendorFloorPlan } from './floorplan.js?v=20261219-148';
+import { printStatement } from './print.js?v=20261219-148';
 
 // §129 (Scott, Dec 4, 2026): the vendor's own statement opens as a
 // print sheet (print.js printStatement) instead of §127's file

@@ -6,10 +6,10 @@
 // in the shared sheet system, every mutation re-fetches, and a save only
 // ever sends the fields it means to change (§5 R-7: the event-capacity
 // floor now bites only when capacity is actually reduced, server-side).
-import { api, esc, money, nice, niceShort, clock, getToken } from './api.js?v=20261219-147';
-import { standardizeArea, findVendorSpot, spotLabel } from './floorplan.js?v=20261219-147';
-import { vendorIdentityKey, normalizeSpace } from './data.js?v=20261219-147';
-import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261219-147';
+import { api, esc, money, nice, niceShort, clock, getToken } from './api.js?v=20261219-148';
+import { standardizeArea, findVendorSpot, spotLabel } from './floorplan.js?v=20261219-148';
+import { vendorIdentityKey, normalizeSpace } from './data.js?v=20261219-148';
+import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261219-148';
 
 const stamp = v => v ? new Date(v).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
 const intOr = (v, f) => { const n = parseInt(v, 10); return Number.isInteger(n) && n >= 0 ? n : f; };
@@ -643,8 +643,8 @@ export function renderTools(ctx, root) {
     host.innerHTML = `
       <h3 class="section-title first">Export contacts <span class="status neutral">CSV</span></h3>
       <div class="card content-card">
-        <p class="note">Download every market contact with an email address — vendor accounts, applications, imported attendees, shopper RSVPs, the waitlist and website chat visitors — one row per email, duplicates removed, richest record kept. Columns: name, email, phone, source, most recent market. Ready to upload to the travel CRM.</p>
-        <div class="vendor-actions"><button class="btn small" id="su-export-contacts">Export contacts (CSV)</button></div>
+        <p class="note">Every market contact with an email address — vendor accounts, applications, imported attendees, shopper RSVPs, the waitlist and website chat visitors — one row per email, duplicates removed, richest record kept. Columns: name, email, phone, source, most recent market. Ready to upload to the travel CRM. In the phone app, downloads don't save — use <strong>Email it to me</strong> and the file lands in your inbox as an attachment.</p>
+        <div class="vendor-actions"><button class="btn small" id="su-export-contacts">Download CSV</button><button class="btn small" id="su-export-email">Email it to me</button></div>
         <p class="note" id="su-export-note"></p>
       </div>
       <h3 class="section-title">Email needing attention <span class="status ${problemMail.length ? 'warn' : 'ok'}">${problemMail.length}</span></h3>
@@ -670,12 +670,23 @@ export function renderTools(ctx, root) {
         load();
       } catch (e) { ctx.toast(e.message, true); }
     });
-    // §147: same Blob download pattern as the Expenses CSV export —
-    // the file is built server-side (organizer-only endpoint) and the
-    // browser just saves it, which works in the Android app shell too.
+    // §147: the file is built server-side (organizer-only endpoint) and
+    // downloaded via the same Blob pattern as the Expenses CSV export.
+    // §148: that download is silently swallowed by the Android app
+    // shell (no download listener in the WebView), so the note now
+    // answers every tap — Preparing…, then the counts or the error —
+    // and Email it to me is the route that actually lands the file on
+    // Scott's phone: the server mails it to his organizer inbox as an
+    // attachment, confirmed sent before the app says so.
     const exportBtn = host.querySelector('#su-export-contacts');
+    const exportNote = host.querySelector('#su-export-note');
+    const skippedText = out => {
+      const skipped = (out.skipped_no_email || 0) + (out.skipped_invalid_email || 0);
+      return skipped ? ' ' + skipped + ' record' + (skipped === 1 ? '' : 's') + ' had no usable email and were left out.' : '';
+    };
     if (exportBtn) exportBtn.onclick = async () => {
       exportBtn.disabled = true;
+      if (exportNote) exportNote.textContent = 'Preparing your file…';
       try {
         const out = await toolsCall('export-contacts');
         const blob = new Blob(['\ufeff' + (out.csv || '')], { type: 'text/csv;charset=utf-8' });
@@ -684,12 +695,27 @@ export function renderTools(ctx, root) {
         anchor.download = 'trinity-market-contacts-' + new Date().toISOString().slice(0, 10) + '.csv';
         anchor.click();
         setTimeout(() => URL.revokeObjectURL(anchor.href), 1500);
-        const skipped = (out.skipped_no_email || 0) + (out.skipped_invalid_email || 0);
-        const note = host.querySelector('#su-export-note');
-        if (note) note.textContent = 'Exported ' + (out.count || 0) + ' contacts.' + (skipped ? ' ' + skipped + ' record' + (skipped === 1 ? '' : 's') + ' had no usable email and were left out.' : '');
+        if (exportNote) exportNote.textContent = 'Exported ' + (out.count || 0) + ' contacts.' + skippedText(out) + ' If the file didn\'t save — in the phone app it usually can\'t — tap "Email it to me" and it will land in your inbox.';
         ctx.toast('Contacts exported.');
-      } catch (e) { ctx.toast(e.message, true); }
+      } catch (e) {
+        if (exportNote) exportNote.textContent = 'Export failed: ' + e.message;
+        ctx.toast(e.message, true);
+      }
       exportBtn.disabled = false;
+    };
+    const emailBtn = host.querySelector('#su-export-email');
+    if (emailBtn) emailBtn.onclick = async () => {
+      emailBtn.disabled = true;
+      if (exportNote) exportNote.textContent = 'Emailing the file to you…';
+      try {
+        const out = await toolsCall('email-contacts', {});
+        if (exportNote) exportNote.textContent = 'Emailed ' + (out.count || 0) + ' contacts to ' + (out.recipient || 'your organizer inbox') + ' — the CSV is attached.' + skippedText(out) + ' Forward that email\'s attachment to Eddie for the CRM upload.';
+        ctx.toast('Contacts file emailed to you.');
+      } catch (e) {
+        if (exportNote) exportNote.textContent = 'Email failed: ' + e.message;
+        ctx.toast(e.message, true);
+      }
+      emailBtn.disabled = false;
     };
   };
   load();

@@ -60,7 +60,7 @@ test('§147: the Organizer Tools screen carries the export button and the Blob d
   assert.ok(setup.includes("toolsCall('export-contacts')"), 'the button calls the organizer endpoint');
   assert.ok(setup.includes("'trinity-market-contacts-'"), 'the download filename is set');
   assert.ok(setup.includes("new Blob(['\\ufeff' + (out.csv || '')]"), 'the CSV downloads via the established Blob pattern');
-  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261219-147'"), 'version.js carries the §147 stamp');
+  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261219-148'"), 'version.js carries the §147 stamp');
 });
 
 test('§147: mergeContacts dedupes by normalized email, keeps the richest row, aggregates the latest market', async () => {

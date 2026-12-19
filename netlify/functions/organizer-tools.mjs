@@ -1,4 +1,4 @@
-import {db,identity,flushMail,audit,isUserError} from '../../server/core.mjs';
+import {db,identity,flushMail,queue,audit,isUserError} from '../../server/core.mjs';
 import {spaceUsed} from '../../server/counts.mjs';
 import {buildContactsExport} from '../../server/contacts-export.mjs';
 import {ensureHallwayColumns} from '../../server/hallway.mjs';
@@ -23,6 +23,28 @@ if(req.method==='GET'&&action==='dashboard'){
 // audit-logged because it is the customer list leaving the app.
 if(req.method==='GET'&&action==='export-contacts'){const out=await buildContactsExport(sql);await audit(sql,u,'contacts exported',{count:out.count,skipped_no_email:out.skipped_no_email,skipped_invalid_email:out.skipped_invalid_email});return json(out);}
 if(req.method!=='POST')return json({error:'Method not allowed.'},405);const p=await req.json();
+// §148: Email the contacts export to the organizer himself. The §147
+// Blob download is silently swallowed by the Android app shell (a
+// Capacitor remote-URL WebView with no download listener), so the CSV
+// never landed on Scott's phone even though the export itself worked
+// ("Exported 132 contacts." and no file). Email rides the app's own
+// outbox/Resend machinery with a base64 attachment — the same plumbing
+// that delivers statements and flyer mail — and the send is confirmed
+// from the outbox before the app is told it worked.
+if(action==='email-contacts'){
+ const out=await buildContactsExport(sql);
+ const day=new Date().toLocaleDateString('en-CA',{timeZone:'America/New_York'});
+ const filename='trinity-market-contacts-'+day+'.csv';
+ const skipped=(out.skipped_no_email||0)+(out.skipped_invalid_email||0);
+ const body='Hi Scott,\n\nAttached is the Trinity Crafters Market contacts export: '+out.count+' contacts with an email address, one row per email, duplicates removed.\n\nColumns: name, email, phone, source, most recent market.'+(skipped?'\n\n'+skipped+' record'+(skipped===1?'':'s')+' had no usable email and were left out.':'')+'\n\nForward this file to Eddie to upload the new contacts to the travel CRM.\n\nTrinity Crafters Market';
+ const queued=await sql.begin(async tx=>queue(tx,u.email,'Trinity Crafters Market contacts export — '+out.count+' contacts',body,null,[{filename,content:Buffer.from('\ufeff'+out.csv,'utf8').toString('base64')}]));
+ await flushMail();
+ let [delivery]=await sql`select sent_at,error from market.outbox where id=${queued.id}`;
+ for(let n=0;n<3&&!delivery?.sent_at&&!delivery?.error;n++){await flushMail();[delivery]=await sql`select sent_at,error from market.outbox where id=${queued.id}`;}
+ if(!delivery?.sent_at)throw Error(delivery?.error?('Contacts email was not sent: '+delivery.error):'Contacts email was not sent: the mail service did not confirm delivery.');
+ await audit(sql,u,'contacts export emailed',{count:out.count,skipped_no_email:out.skipped_no_email,skipped_invalid_email:out.skipped_invalid_email,recipient:u.email,filename});
+ return json({ok:true,recipient:u.email,count:out.count,skipped_no_email:out.skipped_no_email,skipped_invalid_email:out.skipped_invalid_email});
+}
 if(action==='retry-email'){const [m]=await sql`select id from market.outbox where id=${p.id}`;if(!m)throw Error('Email record not found.');await sql`update market.outbox set error=null,sent_at=null where id=${p.id}`;await audit(sql,u,'email retry requested',{id:p.id});await flushMail();return json({ok:true});}
 if(action==='reschedule'){const source=p.source,id=p.id;await ensureHallwayColumns(sql);const [dest]=await sql`select * from market.events where id=${p.event_id} and (date + coalesce(end_time,time '15:00') + interval '1 minute') > (now() at time zone 'America/New_York')`;if(!dest)throw Error('Destination market has ended or is no longer available.');const rawSpace=String(p.space||'').toLowerCase(),space=rawSpace==='hallway'?'hallway':rawSpace.startsWith('out')?'outdoor':'indoor';if(dest[space+'_open']===false)throw Error(space==='indoor'?'Indoor applications are closed for that date.':space==='hallway'?'Hallway applications are closed for that date.':'Outdoor applications are closed for that date.');if(await spaceUsed(sql,dest.id,space)>=Number(dest[space+'_capacity']))throw Error('That '+space+' area is sold out.');if(source==='booking'){const [old]=await sql`select event_id,space,price,status from market.bookings where id=${id}`;if(!old||!active(old.status))throw Error('Active booking not found.');await sql`update market.bookings set event_id=${dest.id},space=${space},price=${p.keep_price===false?dest[space+'_price']:old.price} where id=${id}`;await audit(sql,u,'booking rescheduled',{id,from_event:old.event_id,to_event:dest.id,from_space:old.space,to_space:space,price_preserved:p.keep_price!==false});}else{const [old]=await sql`select event_id,space,invoice_amount from market.imported_attendees where id=${id} and not coalesce(cancelled,false)`;if(!old)throw Error('Active manual/imported booking not found.');await sql`update market.imported_attendees set event_id=${dest.id},space=${space},invoice_amount=${p.keep_price===false?dest[space+'_price']:old.invoice_amount} where id=${id}`;await audit(sql,u,'imported booking rescheduled',{id,from_event:old.event_id,to_event:dest.id,from_space:old.space,to_space:space,price_preserved:p.keep_price!==false});}return json({ok:true});}
 if(action==='mark-monthly-paid'){await sql`update market.imported_attendees set payment_status='paid' where id=${p.id} and lower(coalesce(payment_method,''))='monthly billing' and coalesce(payment_status,'')<>'comped'`;await audit(sql,u,'monthly billing marked paid',{id:p.id});return json({ok:true});}
