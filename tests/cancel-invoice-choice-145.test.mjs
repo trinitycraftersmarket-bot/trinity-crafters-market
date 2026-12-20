@@ -119,8 +119,8 @@ test('§145: the v2 client asks with one shared, unmissable sheet', () => {
     'the ban sheet opts into the prompt too');
 });
 
-test('§145: version stamp is 20261219-148', () => {
-  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261219-148'"), 'version.js carries the §145 stamp');
+test('§145: version stamp is 20261220-149', () => {
+  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261220-149'"), 'version.js carries the §145 stamp');
 });
 
 // A tiny fake Stripe: invoice statuses by id, GET-only replies with

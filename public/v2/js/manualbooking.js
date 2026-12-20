@@ -13,13 +13,17 @@
 //     records an amount due; Stripe invoice (Dec 17, 2026) records an
 //     amount due and emails the vendor a Stripe invoice — the record
 //     flips to PAID automatically when they pay (Stripe webhook).
+//   - §149 (Dec 20, 2026): Comped and Trade/Barter are also recorded as
+//     paid at creation — no invoice, no reminders — with the method on
+//     the booking and a vendor_payments ledger row behind the stamp
+//     (Cash gets a ledger row the same way).
 //     Each booked date gets its own confirmation
 //     email from the server.
 //   - Credit card is ONE date at a time: the server verifies the GoDaddy
 //     charge against the booking amount, so a combined multi-date charge
 //     can never match. The amount override is editable only for a single
 //     date; for several dates it shows the combined total, read-only.
-import { esc, getToken, nice } from './api.js?v=20261219-148';
+import { esc, getToken, nice } from './api.js?v=20261220-149';
 
 // The legacy panel shows cents ($45.00); keep that exact formatting here.
 const usd = n => '$' + (Number(n || 0) / 100).toFixed(2);
@@ -53,7 +57,7 @@ export function renderManualBooking(ctx, root) {
   function drawForm(d) {
     slot.innerHTML = `
     <section class="card">
-      <p class="note">Cash and credit card bookings are recorded as paid; Monthly Billing and Stripe invoice record an amount due. With Stripe invoice, the vendor is emailed a Stripe invoice to pay by card — Trinity Crafters Market is a Seastide Co., so the invoice and card charge will show Seastide — and the booking is marked paid automatically when they pay. Tick every market date to book — saving books them all and sends a booking confirmation email for each date.</p>
+      <p class="note">Cash, credit card, Comped and Trade/Barter bookings are recorded as paid; Monthly Billing and Stripe invoice record an amount due. Comped and Trade/Barter send no invoice and no payment reminders — the booking is settled on the books under that method. With Stripe invoice, the vendor is emailed a Stripe invoice to pay by card — Trinity Crafters Market is a Seastide Co., so the invoice and card charge will show Seastide — and the booking is marked paid automatically when they pay. Tick every market date to book — saving books them all and sends a booking confirmation email for each date.</p>
       <div id="v2-mb-result"></div>
       <form id="v2-mb-form">
         <label class="sheet-field">Search existing vendors<input id="v2-mb-search" type="search" autocomplete="off" placeholder="Name, business, email or phone"></label>
@@ -78,7 +82,7 @@ export function renderManualBooking(ctx, root) {
           </div>
           <p class="note" id="v2-mb-summary">No dates ticked yet.</p>
         </fieldset>
-        <label class="sheet-field">Payment method<select name="payment_method" required><option value="cash">Cash</option><option value="credit card">Credit card</option><option value="monthly billing">Monthly Billing</option><option value="stripe invoice">Stripe invoice (email)</option></select></label>
+        <label class="sheet-field">Payment method<select name="payment_method" required><option value="cash">Cash</option><option value="credit card">Credit card</option><option value="monthly billing">Monthly Billing</option><option value="stripe invoice">Stripe invoice (email)</option><option value="comped">Comped</option><option value="trade">Trade / Barter</option></select></label>
         <label class="sheet-field">Amount ($)<input name="amount" type="number" min="0" step="0.01" required></label>
         <div id="v2-mb-cardbox" class="card content-card" hidden>
           <h3 class="section-title first">Credit card payment</h3>
@@ -191,9 +195,9 @@ export function renderManualBooking(ctx, root) {
       summary.textContent = sel.length ? sel.length + ' date' + (sel.length === 1 ? '' : 's') + ' ticked — total ' + usd(total) + '.' + (regApplied ? ' Regular vendor rate applied.' : '') : 'No dates ticked yet.';
       note.textContent = !sel.length ? 'Tick at least one market date.'
         : sel.length > 1 ? 'Each ticked date is booked at its own rate for the space picked on its row; the amount above is the combined total.'
-          + (form.elements.namedItem('payment_method').value === 'monthly billing' ? ' Monthly Billing selected — an amount due is recorded per date.' : form.elements.namedItem('payment_method').value === 'stripe invoice' ? ' Stripe invoice selected — each date gets its own emailed Stripe invoice.' : isCard ? ' Credit card bookings are one date at a time so the GoDaddy charge matches the booking.' : '')
+          + (form.elements.namedItem('payment_method').value === 'monthly billing' ? ' Monthly Billing selected — an amount due is recorded per date.' : form.elements.namedItem('payment_method').value === 'stripe invoice' ? ' Stripe invoice selected — each date gets its own emailed Stripe invoice.' : form.elements.namedItem('payment_method').value === 'comped' ? ' Comped selected — each date is recorded as paid, no invoice sent.' : form.elements.namedItem('payment_method').value === 'trade' ? ' Trade/Barter selected — each date is recorded as paid, no invoice sent.' : isCard ? ' Credit card bookings are one date at a time so the GoDaddy charge matches the booking.' : '')
         : 'Current ' + sel[0].space.value.toLowerCase() + ' rate: ' + usd(rowCents(sel[0])) + '. '
-          + (form.elements.namedItem('payment_method').value === 'monthly billing' ? 'Monthly Billing selected — an invoice will go out; this is the amount due.' : form.elements.namedItem('payment_method').value === 'stripe invoice' ? 'Stripe invoice selected — the vendor is emailed a Stripe invoice for this amount and the booking is marked paid automatically when they pay. The invoice and card charge will show Seastide.' : isCard ? 'Credit card selected — process the payment above before saving.' : 'You can change the amount if needed.');
+          + (form.elements.namedItem('payment_method').value === 'monthly billing' ? 'Monthly Billing selected — an invoice will go out; this is the amount due.' : form.elements.namedItem('payment_method').value === 'stripe invoice' ? 'Stripe invoice selected — the vendor is emailed a Stripe invoice for this amount and the booking is marked paid automatically when they pay. The invoice and card charge will show Seastide.' : form.elements.namedItem('payment_method').value === 'comped' ? 'Comped selected — the booking is recorded as paid under Comped; no invoice is sent and no payment is collected.' : form.elements.namedItem('payment_method').value === 'trade' ? 'Trade/Barter selected — the booking is recorded as paid under Trade-Barter; no invoice is sent.' : isCard ? 'Credit card selected — process the payment above before saving.' : 'You can change the amount if needed.');
     };
     rows.forEach(r => { r.check.onchange = price; r.space.onchange = price; });
     form.elements.namedItem('payment_method').onchange = price;

@@ -392,6 +392,15 @@ const audit=async()=>{};
     create table market.outbox(
       id uuid primary key, recipient text, subject text, body text, html_body text,
       attachments jsonb, sent_at timestamptz, error text, created_at timestamptz not null default now());
+    create table market.vendor_payments(
+      id uuid primary key default gen_random_uuid(), application_id uuid, imported_attendee_id uuid, booking_id uuid,
+      monthly_invoice_id uuid, event_id uuid, amount integer, payment_method text, paid_at timestamptz, note text,
+      vendor_id uuid, recorded_by text, manual_entry boolean not null default false, receipt_sent_at timestamptz,
+      created_at timestamptz not null default now());
+    create table market.expenses(
+      id uuid primary key default gen_random_uuid(), expense_date date not null, event_id uuid,
+      description text not null, category text not null default 'General', amount int not null check(amount>0),
+      notes text not null default '', created_at timestamptz not null default now());
     insert into market.categories(name) values('Other');`);
   mbSql = pgliteSql(db);
   globalThis.__mbSql = mbSql;

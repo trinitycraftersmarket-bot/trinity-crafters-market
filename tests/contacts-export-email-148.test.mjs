@@ -51,5 +51,5 @@ test('§148: the Organizer Tools card offers Download CSV and Email it to me, an
   assert.ok(setup.includes("'Export failed: ' + e.message"), 'a failed export writes the error into the note, not just a toast');
   assert.ok(setup.includes("'Email failed: ' + e.message"), 'a failed email writes the error into the note, not just a toast');
   assert.ok(setup.includes("'Emailed ' + (out.count || 0) + ' contacts to '"), 'a successful email reports the count and recipient in the note');
-  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261219-148'"), 'version.js carries the §148 stamp');
+  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261220-149'"), 'version.js carries the §148 stamp');
 });

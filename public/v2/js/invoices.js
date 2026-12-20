@@ -14,8 +14,8 @@
 // imported rows, monthly-invoices record-payment for monthly rows).
 // Cancelled monthly invoices no longer appear here at all (money.js:
 // they are due $0, not receivables).
-import { api, esc, getToken, money, nice, niceShort, marketName } from './api.js?v=20261219-148';
-import { invoiceRows, invoiceStats, isOverdue, isDueSoon, overdueDays } from './money.js?v=20261219-148';
+import { api, esc, getToken, money, nice, niceShort, marketName } from './api.js?v=20261220-149';
+import { invoiceRows, invoiceStats, isOverdue, isDueSoon, overdueDays } from './money.js?v=20261220-149';
 
 let view = { q: '', status: '', eventId: '' };
 

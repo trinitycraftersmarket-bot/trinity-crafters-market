@@ -7,7 +7,7 @@
 // keys the server enforces with — so a warning shows on the vendor's
 // card at EVERY event, with its why. A ban cancels the vendor's
 // future bookings with NO refunds; unban lifts the ban only.
-import { api, esc, money, nice } from './api.js?v=20261219-148';
+import { api, esc, money, nice } from './api.js?v=20261220-149';
 
 const cleanEmail = s => String(s || '').replace(/,+\s*$/, '').trim().toLowerCase();
 const digits = s => String(s || '').replace(/\D/g, '');

@@ -109,11 +109,23 @@ export default async req=>{
   if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))throw Error('Enter a valid email address.');
   if(!p.event_id)throw Error('Choose a market date.');
   if(!['Inside','Outside','Hallway'].includes(p.space))throw Error('Choose Inside, Outside or Hallway.');
-  if(!['cash','credit card','monthly billing','stripe invoice'].includes(p.payment_method))throw Error('Choose cash, credit card, Monthly Billing, or Stripe invoice.');
+  if(!['cash','credit card','monthly billing','stripe invoice','comped','trade'].includes(p.payment_method))throw Error('Choose cash, credit card, Monthly Billing, Stripe invoice, Comped, or Trade/Barter.');
   if(p.payment_method==='stripe invoice'&&!stripeConfigured())throw Error('Stripe is not connected yet — Stripe invoice bookings cannot be created until Stripe is connected.');
   // 'stripe invoice' + 'monthly billing' bookings start unpaid (an
   // invoice goes out); cash / verified card bookings start paid.
+  // §149: 'comped' + 'trade' bookings also start PAID — the space was
+  // given on the house or settled in trade, so there is nothing to
+  // invoice, remind about, or auto-cancel. The method is recorded on
+  // the booking (payment_method 'Comped' / 'Trade-Barter') and in the
+  // vendor_payments ledger below.
   const invoiced=p.payment_method==='monthly billing'||p.payment_method==='stripe invoice';
+  const storedMethod=p.payment_method==='credit card'?'GoDaddy Payments':p.payment_method==='stripe invoice'?'Stripe':p.payment_method==='comped'?'Comped':p.payment_method==='trade'?'Trade-Barter':p.payment_method;
+  // §149: methods settled at the door get a ledger row in
+  // market.vendor_payments — the same ledger the vendor-payment
+  // action writes (imported_attendee_id + amount + method + paid_at),
+  // so the transaction is on the books in ledger/reports views.
+  // Labels match the ledger's display style ('Cash' in PAY_METHODS).
+  const ledgerMethod=p.payment_method==='cash'?'Cash':p.payment_method==='comped'?'Comped':p.payment_method==='trade'?'Trade-Barter':null;
   const [event]=await sql`select e.*,to_char(e.date,'YYYY-MM-DD') event_date,l.name location,l.address,l.market_name from market.events e join market.locations l on l.id=e.location_id where e.id=${p.event_id} and (e.date + coalesce(e.end_time,time '15:00') + interval '1 minute') > (now() at time zone 'America/New_York')`;
   if(!event)throw Error('That market date has ended or is no longer available.');
   const phoneKey=phone.replace(/[^0-9]/g,''),businessKey=String(business||name).trim().toLowerCase();
@@ -155,12 +167,45 @@ export default async req=>{
    else if(matches.length===0){const [nv]=await sql`insert into market.vendors(name,business,email,phone,description,category_id) values(${name},${business||name},${email},${phone},${selling},${cat.id}) returning id`;vendorId=nv.id;}
   }
   await sql`alter table market.imported_attendees add column if not exists payment_reference text, add column if not exists approval_code text, add column if not exists card_brand text, add column if not exists card_last4 text, add column if not exists payment_processor_status text, add column if not exists paid_at timestamptz, add column if not exists payment_recorded_at timestamptz, add column if not exists payment_recorded_by text`;
-  const [row]=await sql`insert into market.imported_attendees(event_id,name,business,email,phone,category,category_id,category_sold_out,space,source_file,attendance_state,payment_status,invoice_amount,selling,payment_method,payment_reference,approval_code,card_brand,card_last4,payment_processor_status,paid_at,payment_recorded_at,payment_recorded_by,vendor_id)
-   values(${event.id},${name},${business},${email},${phone},${cat.name},${cat.id},false,${p.space},'Manual booking','not_marked',${invoiced?'unpaid':'paid'},${amount},${selling},${p.payment_method==='credit card'?'GoDaddy Payments':p.payment_method==='stripe invoice'?'Stripe':p.payment_method},${godaddyPayment?.transaction_reference||godaddyPayment?.transaction_id||null},${godaddyPayment?.approval_code||null},${godaddyPayment?.brand||null},${godaddyPayment?.last4||null},${godaddyPayment?.status||null},${invoiced?null:(godaddyPayment?.created_at||new Date().toISOString())},${invoiced?null:new Date().toISOString()},${invoiced?null:u.email},${vendorId}) returning id`;
+  // §149: the offset book's lazy columns (same set
+  // server/tumbler-credit.mjs ensures for Ashley's credit rows).
+  const offsetBook=ledgerMethod==='Trade-Barter'||ledgerMethod==='Comped';
+  if(offsetBook)await sql`alter table market.expenses add column if not exists payee text not null default '', add column if not exists settled_at timestamptz, add column if not exists settled_by text, add column if not exists tumbler_quantity integer, add column if not exists tumbler_source_type text, add column if not exists tumbler_source_id uuid`;
+  const row=await sql.begin(async tx=>{
+   const [r]=await tx`insert into market.imported_attendees(event_id,name,business,email,phone,category,category_id,category_sold_out,space,source_file,attendance_state,payment_status,invoice_amount,selling,payment_method,payment_reference,approval_code,card_brand,card_last4,payment_processor_status,paid_at,payment_recorded_at,payment_recorded_by,vendor_id)
+   values(${event.id},${name},${business},${email},${phone},${cat.name},${cat.id},false,${p.space},'Manual booking','not_marked',${invoiced?'unpaid':'paid'},${amount},${selling},${storedMethod},${godaddyPayment?.transaction_reference||godaddyPayment?.transaction_id||null},${godaddyPayment?.approval_code||null},${godaddyPayment?.brand||null},${godaddyPayment?.last4||null},${godaddyPayment?.status||null},${invoiced?null:(godaddyPayment?.created_at||new Date().toISOString())},${invoiced?null:new Date().toISOString()},${invoiced?null:u.email},${vendorId}) returning id`;
+   // §149: a booking settled at creation (Cash / Comped / Trade-Barter)
+   // writes its vendor_payments ledger row in the same transaction —
+   // §143's rule is that every path stamping a record paid has a
+   // ledger row behind it. The amount is the booking amount, so a
+   // comp/trade shows its value with the method that settled it.
+   if(ledgerMethod&&amount>0)await tx`insert into market.vendor_payments(application_id,imported_attendee_id,booking_id,amount,payment_method,paid_at,note,vendor_id,recorded_by) values(null,${r.id},null,${amount},${ledgerMethod},now(),${'Manual booking'},${vendorId},${u.email})`;
+   // §149: a Comped / Trade-Barter booking ALSO writes its offset
+   // into the market.expenses book — the same non-cash offset ledger
+   // family as Ashley's tumbler credits (§120: an expenses row dated
+   // on the market date, linked to the event, payee named). Category
+   // is 'Trade Credit' / 'Comped', deliberately NOT 'Tumbler Credit':
+   // the Tumbler Credit Report's detector (expenses.js isTumblerRow)
+   // sweeps category/description matches into Ashley's Salty Luna
+   // reconciliation and would misstate her tumbler totals. These
+   // rows surface on the Expenses screen and in Reports' per-market
+   // P&L, where the paid booking (+income) and the offset (−expense)
+   // net to zero — the two sides of the trade, on the books. The
+   // source trace (tumbler_source_type/id) points back at this
+   // booking, the same columns the tumbler rows carry.
+   if(offsetBook&&amount>0){
+    const offsetCategory=ledgerMethod==='Trade-Barter'?'Trade Credit':'Comped';
+    const offsetNote=ledgerMethod==='Trade-Barter'
+     ?'Trade/Barter settlement for a manual booking — '+money(amount)+' booth fee offset in trade; no cash collected.'
+     :'Comped manual booking — '+money(amount)+' booth fee comped by the organizer; no cash collected.';
+    await tx`insert into market.expenses(expense_date,event_id,description,category,amount,notes,payee,tumbler_source_type,tumbler_source_id) values(${String(event.event_date||'').trim()||dateOnly(event.date)},${event.id},${offsetCategory},${offsetCategory},${amount},${offsetNote},${business||name},'manual-booking',${r.id})`;
+   }
+   return r;
+  });
   const ymd=String(event.event_date||'').trim()||dateOnly(event.date);
   if(!ymd)throw Error('Market date is invalid.');
   const [yy,mm,dd]=ymd.split('-').map(Number);const d=new Intl.DateTimeFormat('en-US',{weekday:'long',month:'long',day:'numeric',year:'numeric',timeZone:'America/New_York'}).format(new Date(Date.UTC(yy,mm-1,dd,17)));
-  const body=`TRINITY CRAFTERS MARKET\nBOOKING CONFIRMATION\n\nHi ${name},\n\nYour vendor space is confirmed.\n\nMarket: ${event.market_name||event.title||'Trinity Crafters Market'}\nDate: ${d}\nLocation: ${event.location}\nAddress: ${event.address||''}\nSpace: ${p.space}\nWhat you sell: ${selling}\nPayment: ${p.payment_method==='stripe invoice'?'You will receive a Stripe invoice by email for '+money(amount)+' — you can pay it by card on Stripe\'s secure payment page. '+SEASTIDE_NOTE:p.payment_method==='monthly billing'?'Monthly Billing — '+money(amount)+' due; an invoice will be sent.':money(amount)+' by '+p.payment_method}\n\nPlease keep this email for your records. Additional setup instructions will be sent before the market.\n\nTrinity Crafters Market\ntrinitycraftersmarket@gmail.com`;
+  const body=`TRINITY CRAFTERS MARKET\nBOOKING CONFIRMATION\n\nHi ${name},\n\nYour vendor space is confirmed.\n\nMarket: ${event.market_name||event.title||'Trinity Crafters Market'}\nDate: ${d}\nLocation: ${event.location}\nAddress: ${event.address||''}\nSpace: ${p.space}\nWhat you sell: ${selling}\nPayment: ${p.payment_method==='stripe invoice'?'You will receive a Stripe invoice by email for '+money(amount)+' — you can pay it by card on Stripe\'s secure payment page. '+SEASTIDE_NOTE:p.payment_method==='monthly billing'?'Monthly Billing — '+money(amount)+' due; an invoice will be sent.':p.payment_method==='comped'?'Comped — no charge for this space.':p.payment_method==='trade'?'Trade/Barter — settled by trade; no payment due.':money(amount)+' by '+p.payment_method}\n\nPlease keep this email for your records. Additional setup instructions will be sent before the market.\n\nTrinity Crafters Market\ntrinitycraftersmarket@gmail.com`;
   await sql.begin(async tx=>{await queue(tx,email,'Trinity Crafters Market Booking Confirmation — '+d,body);await audit(tx,u,'manual vendor booking',{id:row.id,event_id:event.id,email,space:p.space,payment_method:p.payment_method,amount,godaddy_payment:godaddyPayment});});
   await flushMail();
   // Never report a successful manual booking email unless this specific confirmation was actually accepted by the mail service.
