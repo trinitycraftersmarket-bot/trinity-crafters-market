@@ -4,8 +4,8 @@
 // "Offer anyway" override. Ported from the legacy waitlistPanel(): same
 // payload fields (applications + waitlistOffers + counts), same actions
 // (waitlist-offer, booking approve). Mutations re-fetch, then re-render.
-import { api, esc, nice, niceShort } from './api.js?v=20261220-149';
-import { normalizeSpace } from './data.js?v=20261220-149';
+import { api, fn, esc, nice, niceShort } from './api.js?v=20261222-150';
+import { normalizeSpace } from './data.js?v=20261222-150';
 
 let view = { eventId: '', space: '' };
 
@@ -85,6 +85,63 @@ export function renderWaitlist(ctx, root) {
     };
   }
 
+  function moveDateSheet(b) {
+    // §150 (Scott, Dec 22, 2026): the same "Move to another date"
+    // action the Applications closed list carries — pick a different
+    // upcoming date and the vendor leaves the wait-list, landing
+    // approved on the new date. Driven by the move-requests
+    // organizer-waitlist actions; sold-out / full dates stay pickable
+    // with their warning shown (Scott's call, never a hard block).
+    const spaceLabel = s => s === 'outdoor' ? 'Outside' : s === 'hallway' ? 'Hallway' : 'Inside';
+    ctx.openSheet(`<h3 class="sheet-title">Move to another date</h3><p>Checking dates for <strong>${esc(b.business || b.name || 'this vendor')}</strong>…</p>`);
+    (async () => {
+      let v;
+      try { v = await fn('move-requests', { action: 'organizer-waitlist-options', source_id: b.id }); }
+      catch (e) { ctx.toast(e.message, true); ctx.closeSheet(); return; }
+      const who = v.source?.business || v.source?.name || b.business || b.name || 'this vendor';
+      if (!v.movable) {
+        ctx.openSheet(`
+          <h3 class="sheet-title">Move to another date — ${esc(who)}</h3>
+          <p>${esc(v.reason || 'This booking cannot be moved.')}</p>
+          <div class="sheet-actions"><button class="btn" data-sheet-close>Close</button></div>`);
+        return;
+      }
+      const targets = v.targets || [], excluded = v.excluded || [];
+      ctx.openSheet(`
+        <h3 class="sheet-title">Move to another date — ${esc(who)}</h3>
+        <p>Wait-listed for <strong>${esc(nice(b.date))}</strong> (${spaceLabel(normalizeSpace(b.space))}). Picking a date moves them off the wait-list and approves them for that date right away, in the same space. The wait-list reason is cleared and the vendor is emailed the new date — payment is not taken; the invoice is yours to send from the card afterwards.</p>
+        <p class="note">Dates flagged <strong>sold out</strong> or <strong>full</strong> can still be picked — the warning is shown, the call is yours.</p>
+        ${targets.length ? `<form id="v2-wl-move-form">
+          ${targets.map(t => `<div class="move-target">
+            <label class="checkline"><input type="radio" name="to" value="${esc(t.event.id)}" required> <strong>${esc(nice(t.event.date))}</strong> — ${esc(t.event.location || '')}</label>
+            ${(t.warnings || []).length ? `<p class="note flag-note"><strong>⚠ Heads up:</strong> ${t.warnings.map(esc).join(' ')}</p>` : ''}
+          </div>`).join('')}
+          <p class="note flag-note" id="v2-wl-move-error" hidden></p>
+          <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Never mind</button><button class="btn primary">Move &amp; approve</button></div>
+        </form>` : '<p><strong>No other dates are available for this vendor right now.</strong></p>'}
+        ${excluded.length ? `<div class="note"><p><strong>Why some dates aren't listed:</strong></p><ul>${excluded.map(x => `<li>${esc(nice(x.event?.date))} — ${esc((x.problems || [])[0] || 'Not available')}</li>`).join('')}</ul></div>` : ''}`);
+      const form = ctx.sheetEl.querySelector('#v2-wl-move-form');
+      if (form) form.onsubmit = async e => {
+        e.preventDefault();
+        const radio = form.querySelector('input[name="to"]:checked');
+        if (!radio) return;
+        const btn = form.querySelector('button.btn.primary');
+        if (btn) btn.disabled = true;
+        try {
+          const out = await fn('move-requests', { action: 'organizer-waitlist-move', source_id: b.id, to_event_id: radio.value });
+          ctx.closeSheet();
+          await ctx.refreshAdmin();
+          draw();
+          ctx.toast('Moved — ' + who + ' is off the wait-list and ' + (out.status === 'paid' ? 'paid' : 'approved') + ' for ' + nice(out.to?.date) + '. The vendor has been emailed.' + ((out.warnings || []).length ? ' Moved despite: ' + out.warnings.join(' ') : ''));
+        } catch (err) {
+          const errEl = form.querySelector('#v2-wl-move-error');
+          if (errEl) { errEl.hidden = false; errEl.textContent = err.message; }
+          if (btn) btn.disabled = false;
+        }
+      };
+    })();
+  }
+
   function cardHtml(b, pos, offers) {
     const ci = catInfo(b);
     const offer = offerState(b, offers);
@@ -111,6 +168,7 @@ export function renderWaitlist(ctx, root) {
       <div class="vendor-actions">
         <button class="btn primary small" data-act="offer" data-id="${esc(b.id)}">Offer anyway</button>
         <button class="btn small" data-act="approve" data-id="${esc(b.id)}">Approve from wait-list</button>
+        <button class="btn small" data-act="move-date" data-id="${esc(b.id)}">📅 Move to another date</button>
         ${b.email ? `<a class="btn small ghost" href="mailto:${esc(b.email)}">Email vendor</a>` : ''}
       </div>
     </article>`;
@@ -131,6 +189,7 @@ export function renderWaitlist(ctx, root) {
       if (!b) { ctx.toast('That vendor is no longer wait-listed — reloading.', true); ctx.refreshAdmin().then(draw); return; }
       if (btn.dataset.act === 'offer') mutate(() => api('waitlist-offer', { id: b.id }), 'Offer sent — the vendor has 12 hours to accept.');
       else if (btn.dataset.act === 'approve') approveSheet(b);
+      else if (btn.dataset.act === 'move-date') moveDateSheet(b);
     });
   }
 

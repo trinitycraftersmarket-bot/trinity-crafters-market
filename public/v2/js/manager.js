@@ -5,10 +5,10 @@
 // `manager` payload does not carry (prices, payment internals,
 // inspection on booking rows) are not rendered at all. Everything
 // renders from the manager payload; every mutation re-fetches it.
-import { api, fn, esc, money, nice } from './api.js?v=20261220-149';
-import { invoiceChoiceSheet } from './discipline.js?v=20261220-149';
-import { managerAttendeeRows } from './data.js?v=20261220-149';
-import { renderSavedFloorPlan } from './floorplan.js?v=20261220-149';
+import { api, fn, esc, money, nice } from './api.js?v=20261222-150';
+import { invoiceChoiceSheet } from './discipline.js?v=20261222-150';
+import { managerAttendeeRows } from './data.js?v=20261222-150';
+import { renderSavedFloorPlan } from './floorplan.js?v=20261222-150';
 
 const todayStr = () => new Date().toLocaleDateString('en-CA');
 const fmtWhen = v => v ? new Date(v).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '—';

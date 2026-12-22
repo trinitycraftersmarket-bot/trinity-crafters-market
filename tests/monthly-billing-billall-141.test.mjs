@@ -107,9 +107,9 @@ test('§141 classic: no roster exists in the classic panel, so Bill All is v2-on
   assert.ok(!CLASSIC.includes('Bill All'), 'no Bill All UI was bolted onto the classic panel');
 });
 
-test('§141: v2 cache stamp is 20261220-149', () => {
-  assert.ok(BILLING.includes('?v=20261220-149'), 'billing.js imports carry the §141 stamp');
-  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261220-149'"), 'version.js carries the §141 stamp');
+test('§141: v2 cache stamp is 20261222-150', () => {
+  assert.ok(BILLING.includes('?v=20261222-150'), 'billing.js imports carry the §141 stamp');
+  assert.ok(read('public/v2/js/version.js').includes("VERSION = '20261222-150'"), 'version.js carries the §141 stamp');
 });
 
 // ------------------------------------------------------------- behavioral

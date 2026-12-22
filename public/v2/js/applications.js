@@ -9,8 +9,8 @@
 // from a legacy module. v2 cannot import legacy modules, so the flag here
 // uses the scan SAVED on the application at submit time
 // (agreements.category_scan) — the same data the legacy review reads first.
-import { api, fn, esc, money, nice, niceShort } from './api.js?v=20261220-149';
-import { normalizeSpace, attendeeRows, spotsOpen } from './data.js?v=20261220-149';
+import { api, fn, esc, money, nice, niceShort } from './api.js?v=20261222-150';
+import { normalizeSpace, attendeeRows, spotsOpen } from './data.js?v=20261222-150';
 
 const STATUS_LABEL = { pending: 'Pending', approved: 'Approved', held: 'Payment due', paid: 'Paid', waitlist: 'Wait-list', declined: 'Declined', cancelled: 'Cancelled', expired: 'Expired' };
 const STATUS_CLASS = { pending: 'warn', approved: 'neutral', held: 'warn', paid: 'ok', waitlist: 'neutral', declined: 'bad', cancelled: 'bad', expired: 'bad' };
@@ -235,6 +235,7 @@ export function renderApplications(ctx, root) {
     if (b.status === 'pending' || b.status === 'waitlist') return `
       <button class="btn primary small" data-act="status" data-status="approved" data-id="${id}">Approve</button>
       <button class="btn small" data-act="status" data-status="declined" data-id="${id}">Decline</button>
+      ${b.status === 'waitlist' ? `<button class="btn small" data-act="move-date" data-id="${id}">📅 Move to another date</button>` : ''}
       ${savedCategoryFlag(b) ? `<button class="btn small" data-act="catapprove" data-id="${id}">Approve category</button>` : ''}`;
     if (b.status === 'approved') return `<button class="btn primary small" data-act="stripe-invoice" data-id="${id}">Create &amp; send Stripe invoice</button>`;
     if (b.status === 'held') return `
@@ -346,6 +347,64 @@ export function renderApplications(ctx, root) {
       }
     });
   }
+  function moveDateSheet(b) {
+    // §150 (Scott, Dec 22, 2026): "Move to another date" on a
+    // wait-listed card — pick a different upcoming date and the
+    // booking leaves the wait-list, landing approved on the new date.
+    // Same sheet shape as the Attendees organizer move (§68), driven
+    // by the move-requests organizer-waitlist actions. Sold-out and
+    // full dates stay pickable with their warning shown — Scott's
+    // call, never a hard block; only genuine blocks (vendor already
+    // on that date, closed/ended date) are listed as unavailable.
+    const spaceLabel = s => s === 'outdoor' ? 'Outside' : s === 'hallway' ? 'Hallway' : 'Inside';
+    ctx.openSheet(`<h3 class="sheet-title">Move to another date</h3><p>Checking dates for <strong>${esc(b.business || b.name || 'this vendor')}</strong>…</p>`);
+    (async () => {
+      let v;
+      try { v = await fn('move-requests', { action: 'organizer-waitlist-options', source_id: b.id }); }
+      catch (e) { ctx.toast(e.message, true); ctx.closeSheet(); return; }
+      const who = v.source?.business || v.source?.name || b.business || b.name || 'this vendor';
+      if (!v.movable) {
+        ctx.openSheet(`
+          <h3 class="sheet-title">Move to another date — ${esc(who)}</h3>
+          <p>${esc(v.reason || 'This booking cannot be moved.')}</p>
+          <div class="sheet-actions"><button class="btn" data-sheet-close>Close</button></div>`);
+        return;
+      }
+      const targets = v.targets || [], excluded = v.excluded || [];
+      ctx.openSheet(`
+        <h3 class="sheet-title">Move to another date — ${esc(who)}</h3>
+        <p>Wait-listed for <strong>${esc(nice(b.date))}</strong> (${spaceLabel(normalizeSpace(b.space))}). Picking a date moves them off the wait-list and approves them for that date right away, in the same space. The wait-list reason is cleared and the vendor is emailed the new date — payment is not taken; the invoice is yours to send from the card afterwards.</p>
+        <p class="note">Dates flagged <strong>sold out</strong> or <strong>full</strong> can still be picked — the warning is shown, the call is yours.</p>
+        ${targets.length ? `<form id="v2-wl-move-form">
+          ${targets.map(t => `<div class="move-target">
+            <label class="checkline"><input type="radio" name="to" value="${esc(t.event.id)}" required> <strong>${esc(nice(t.event.date))}</strong> — ${esc(t.event.location || '')}</label>
+            ${(t.warnings || []).length ? `<p class="note flag-note"><strong>⚠ Heads up:</strong> ${t.warnings.map(esc).join(' ')}</p>` : ''}
+          </div>`).join('')}
+          <p class="note flag-note" id="v2-wl-move-error" hidden></p>
+          <div class="sheet-actions"><button type="button" class="btn" data-sheet-close>Never mind</button><button class="btn primary">Move &amp; approve</button></div>
+        </form>` : '<p><strong>No other dates are available for this vendor right now.</strong></p>'}
+        ${excluded.length ? `<div class="note"><p><strong>Why some dates aren't listed:</strong></p><ul>${excluded.map(x => `<li>${esc(nice(x.event?.date))} — ${esc((x.problems || [])[0] || 'Not available')}</li>`).join('')}</ul></div>` : ''}`);
+      const form = ctx.sheetEl.querySelector('#v2-wl-move-form');
+      if (form) form.onsubmit = async e => {
+        e.preventDefault();
+        const radio = form.querySelector('input[name="to"]:checked');
+        if (!radio) return;
+        const btn = form.querySelector('button.btn.primary');
+        if (btn) btn.disabled = true;
+        try {
+          const out = await fn('move-requests', { action: 'organizer-waitlist-move', source_id: b.id, to_event_id: radio.value });
+          ctx.closeSheet();
+          await ctx.refreshAdmin();
+          draw();
+          ctx.toast('Moved — ' + who + ' is off the wait-list and ' + (out.status === 'paid' ? 'paid' : 'approved') + ' for ' + nice(out.to?.date) + '. The vendor has been emailed.' + ((out.warnings || []).length ? ' Moved despite: ' + out.warnings.join(' ') : ''));
+        } catch (err) {
+          const errEl = form.querySelector('#v2-wl-move-error');
+          if (errEl) { errEl.hidden = false; errEl.textContent = err.message; }
+          if (btn) btn.disabled = false;
+        }
+      };
+    })();
+  }
   function waitlistSheet(b) {
     ctx.openSheet(`
       <h3 class="sheet-title">Move to wait-list</h3>
@@ -426,6 +485,7 @@ export function renderApplications(ctx, root) {
       if (!b) { ctx.toast('That application is no longer in the list — reloading.', true); ctx.refreshAdmin().then(draw); return; }
       const act = btn.dataset.act;
       if (act === 'details') detailsSheet(b);
+      else if (act === 'move-date') moveDateSheet(b);
       else if (act === 'approve-credit') approveCreditSheet(b);
       else if (act === 'more') moreSheet(b);
       else if (act === 'status') statusSheet(b, btn.dataset.status);

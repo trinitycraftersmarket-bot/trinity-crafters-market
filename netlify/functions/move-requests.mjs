@@ -4,7 +4,7 @@
 // server/moves.mjs; capacity/category math in server/counts.mjs.
 import {db, ready, json, identity, banned, flushMail, isUserError} from '../../server/core.mjs';
 import {hasStaffPermission, MOVE_REQUEST_PERMISSION} from '../../server/permissions.mjs';
-import {approveMoveRequest, cancelMoveRequest, createMoveRequest, declineMoveRequest, eligibleTargets, ensureMoveSchema, loadMoveSource, movableSources, organizerMove, organizerMoveTargets} from '../../server/moves.mjs';
+import {approveMoveRequest, cancelMoveRequest, createMoveRequest, declineMoveRequest, eligibleTargets, ensureMoveSchema, loadMoveSource, movableSources, organizerMove, organizerMoveTargets, organizerMoveWaitlisted, waitlistMoveTargets} from '../../server/moves.mjs';
 
 const lock = tx => tx`select pg_advisory_xact_lock(708821)`;
 const clean = (v, max = 200) => String(v ?? '').trim().slice(0, max);
@@ -103,6 +103,31 @@ export default async req => {
       });
       await flushMail();
       return json({ok: true, space: out.space, from: {date: out.from?.date ?? null, location: out.from?.location ?? null}, to: {date: out.to?.date ?? null, location: out.to?.location ?? null}, resolved_request: out.request ? {id: out.request.id, status: out.request.status} : null});
+    }
+
+    // §150 (Scott, Dec 22, 2026): move a WAIT-LISTED booking to another
+    // date and off the wait-list, from the Applications closed list or
+    // the Wait List screen. Options lists every other open date with
+    // its sold-out / full warnings (warnings never block — Scott's
+    // call); the move lands the booking approved on the new date.
+    if (p.action === 'organizer-waitlist-options') {
+      if (!canDecide(u)) return json({error: 'Move-request access has not been assigned.'}, 403);
+      const source = await loadMoveSource(sql, 'booking', clean(p.source_id, 40));
+      if (!source) return json({error: 'That booking could not be found.'}, 404);
+      const summary = {name: source.name, business: source.business, space: source.space, status: source.status};
+      if (source.status !== 'waitlist') return json({ok: true, movable: false, reason: `That booking is not on the wait-list (status: ${source.status}).`, source: summary});
+      const out = await sql.begin(async tx => { await lock(tx); return waitlistMoveTargets(tx, source); });
+      return json({ok: true, movable: true, source: summary, targets: out.targets, excluded: out.excluded});
+    }
+
+    if (p.action === 'organizer-waitlist-move') {
+      if (!canDecide(u)) return json({error: 'Move-request approval has not been assigned.'}, 403);
+      const out = await sql.begin(async tx => {
+        await lock(tx);
+        return organizerMoveWaitlisted(tx, {sourceId: clean(p.source_id, 40), targetEventId: clean(p.to_event_id, 40), actor: u});
+      });
+      await flushMail();
+      return json({ok: true, status: out.status, warnings: out.warnings, from: {date: out.from?.date ?? null, location: out.from?.location ?? null}, to: {date: out.to?.date ?? null, location: out.to?.location ?? null}});
     }
 
     if (p.action === 'approve' || p.action === 'decline') {

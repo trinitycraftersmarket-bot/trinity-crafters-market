@@ -7,9 +7,9 @@
 // filled meanwhile, approval refuses with the specific reason and the request
 // stays pending. All capacity / category / duplicate math goes through
 // server/counts.mjs — this module writes no count SQL of its own.
-import {audit, queue} from './core.mjs';
+import {audit, banned, queue} from './core.mjs';
 import {eventInventory, normalizeSpace, vendorIdentityKey} from './counts.mjs';
-import {scanWaitlist} from './waitlist.mjs';
+import {resolveOffers, scanWaitlist} from './waitlist.mjs';
 import {ensureHallwayColumns} from './hallway.mjs';
 
 export const MOVE_CUTOFF_HOURS = 48;
@@ -327,4 +327,98 @@ export async function organizerMove(tx, {sourceType, sourceId, targetEventId, sp
   // The vacated old-date spot may open a waitlist offer.
   await scanWaitlist(tx, source.event_id, {space: source.space, actor});
   return {source, from, to: target, space: effSpace, request: resolvedRequest};
+}
+
+// ---- §150: organizer moves a WAIT-LISTED booking to another date ---------
+// Scott (Dec 22, 2026): "On the wait-list section add a button to move
+// them to another date and off the wait-list." A wait-listed booking is
+// not confirmed, so organizerMove refuses it — this sibling path takes
+// it OFF the wait-list onto the picked date in the state a normal
+// approval lands in: status 'approved' (or 'paid' for a $0 coupon
+// booking, §63 parity), wait-list stamp / offer / reason cleared, any
+// outstanding offer resolved as accepted (the approve flow's rule).
+// The transfer itself is the shared performTransfer and the vendor gets
+// the date-changed email. Difference from organizerMove: capacity is
+// NOT a hard refusal here. A sold-out date, a full space or a full
+// category comes back as a WARNING the picker shows Scott — he can
+// proceed anyway (his call); proceeding over a full category records
+// the booking as a category exception, exactly like the approve
+// sheet's exception checkbox. Genuine blocks stay hard: the vendor
+// already holding a spot/application on the target date, a closed or
+// ended date, a banned vendor.
+const WAITLIST_SOFT_PROBLEM = [/is full for that date\.$/, /marked sold out\.$/];
+
+// Split targetProblems' flat list for a wait-listed source into hard
+// blocks and organizer-overridable warnings. targetProblems returns
+// early on a sold-out date, before its duplicate checks run — a
+// double-booking must stay a hard block even then, so when only
+// warnings surfaced, the duplicate checks run explicitly here.
+export async function waitlistMoveAssessment(tx, source, target) {
+  const problems = await targetProblems(tx, source, target);
+  const warnings = [], hard = [];
+  for (const p of problems) (WAITLIST_SOFT_PROBLEM.some(re => re.test(p)) ? warnings : hard).push(p);
+  if (!hard.length && target) {
+    const key = vendorIdentityKey({vendor_id: source.vendor_id, email: source.email, phone: source.phone, business: source.business, name: source.name});
+    const inv = await eventInventory(tx, target.id);
+    if (inv.vendors.some(v => v.key === key)) hard.push('You already have a spot on that date.');
+    const email = emailKey(source.email);
+    if (!hard.length && email) {
+      const [pend] = await tx`select b.id from market.bookings b join market.applications a on a.id = b.application_id where b.event_id = ${target.id} and lower(a.email) = ${email} and b.status in ('pending','waitlist') and b.id <> ${source.source_id} limit 1`;
+      if (pend) hard.push('You already have an application or waitlist spot for that date.');
+    }
+    if (!hard.length && source.application_id) {
+      const [sameApp] = await tx`select id from market.bookings where application_id = ${source.application_id} and event_id = ${target.id} and id <> ${source.source_id} limit 1`;
+      if (sameApp) hard.push('You already have a booking record for that date.');
+    }
+  }
+  return {problems: hard, warnings};
+}
+
+// Picker data for the wait-list move: every other open, unended date is
+// either a target (with its warnings, possibly empty) or excluded with
+// the first hard reason — never silently dropped.
+export async function waitlistMoveTargets(tx, source) {
+  const rows = await tx`select ev.id from market.events ev where ev.open and ev.id <> ${source.event_id}
+    and (ev.date + coalesce(ev.end_time, time '15:00') + interval '1 minute') > (now() at time zone 'America/New_York') order by ev.date`;
+  const targets = [], excluded = [];
+  for (const r of rows) {
+    const target = await eventRow(tx, r.id);
+    const {problems, warnings} = await waitlistMoveAssessment(tx, source, target);
+    (problems.length ? excluded : targets).push(problems.length ? {event: target, problems} : {event: target, warnings});
+  }
+  return {targets, excluded};
+}
+
+export async function organizerMoveWaitlisted(tx, {sourceId, targetEventId, actor}) {
+  await ensureMoveSchema(tx);
+  const source = await loadMoveSource(tx, 'booking', sourceId);
+  if (!source) throw Error('That booking could not be found.');
+  if (source.status !== 'waitlist') throw Error(`That booking is not on the wait-list (status: ${source.status}), so the wait-list move does not apply.`);
+  if (await banned(tx, {id: source.user_id, email: source.email}, source.phone)) throw Error('This vendor is banned. Unban them before approving or confirming.');
+  const from = await eventRow(tx, source.event_id);
+  if (!from) throw Error('The current market date could not be found.');
+  const target = await eventRow(tx, targetEventId);
+  const {problems, warnings} = await waitlistMoveAssessment(tx, source, target);
+  if (problems.length) throw Error(`Cannot move: ${problems[0]}`);
+  const categoryFull = warnings.some(w => /category is full/i.test(w));
+  // §63 parity with the approve flow: a $0 coupon booking settles as
+  // paid-by-coupon instead of landing in the unpaid/invoice flow.
+  const [bk] = await tx`select price, coupon_code, category_exception from market.bookings where id = ${source.source_id}`;
+  const couponPaid = !!bk && Number(bk.price) === 0 && !!bk.coupon_code;
+  await performTransfer(tx, {source, target, space: source.space});
+  await tx`update market.bookings set status = ${couponPaid ? 'paid' : 'approved'},
+    waitlisted_at = null, waitlist_offered_at = null, decision_reason = null,
+    category_exception = ${categoryFull || !!bk?.category_exception},
+    paid_at = case when ${couponPaid} then now() else paid_at end,
+    payment_method = case when ${couponPaid} then ${'Coupon ' + (bk?.coupon_code || '')} else payment_method end,
+    comped_at = case when ${couponPaid} then null else comped_at end,
+    comp_reason = case when ${couponPaid} then null else comp_reason end
+    where id = ${source.source_id}`;
+  // Leaving the wait-list by approval resolves any live offer as
+  // accepted — the same rule the booking action applies.
+  await resolveOffers(tx, source.source_id, 'accepted');
+  await audit(tx, actor, 'waitlist booking moved to new date (organizer)', {organizer_initiated: true, from_waitlist: true, source_type: 'booking', source_id: source.source_id, vendor: source.business || source.name, email: source.email, from_event: source.event_id, to_event: target.id, from: dateOnly(from.date), to: dateOnly(target.date), warnings, category_exception: categoryFull || !!bk?.category_exception, coupon_paid: couponPaid});
+  await queue(tx, source.email, `Date changed — you're now booked for ${fmtDate(target.date)}`,
+    `Hi ${source.name},\n\nGood news — we moved you off the wait-list and booked you for a new date.\n\nYou were wait-listed for ${fmtDate(from.date)}. Your booking is now:\n\n${fmtDate(target.date)}\n10 AM–3 PM Eastern\n${target.location}\n${target.address}\n${spaceLabel(source.space)} space — ${money(source.amount_due)}\n\n${couponPaid ? 'Your booking is settled — nothing is due.' : 'Your spot is approved for the new date; payment is not taken yet — your invoice follows separately.'} You'll get a fresh booth assignment for the new date.\n\nWe operate rain or shine. Please don't pack up before 3 PM, and please advertise the market on Facebook.\n\nTrinity Crafters Market\n${ORGANIZER_EMAIL}`);
+  return {source, from, to: target, warnings, status: couponPaid ? 'paid' : 'approved'};
 }
