@@ -138,6 +138,23 @@ test('webhook settle: invoice.paid flips booking, imported attendee and monthly 
   assert.equal(none, null, 'an unknown invoice matches nothing');
 });
 
+test('webhook settle: monthly invoice matches via the metadata tag when the stored Stripe id is stale — and heals the link', async () => {
+  const { sql } = await seededDb();
+  const { settleStripeInvoicePaid } = await import('../server/stripe.mjs');
+  const actor = { email: 'stripe-webhook' };
+  const miId = crypto.randomUUID();
+  await sql`insert into market.vendor_invoices(id,vendor_email,vendor_name,business,billing_period,amount,status,stripe_invoice_id) values(${miId},'v@example.com','Vendor','Crafts','2027-01',4000,'emailed','in_stale000')`;
+  const r = await settleStripeInvoicePaid(sql, actor, { id: 'in_fresh111', status: 'paid', amount_paid: 4000, metadata: { kind: 'monthly', monthly_invoice_id: miId } });
+  assert.equal(r.kind, 'monthly'); assert.equal(r.settled, true); assert.equal(r.relinked, true);
+  const [mi] = await sql`select * from market.vendor_invoices where id=${miId}`;
+  assert.equal(mi.status, 'paid'); assert.ok(mi.paid_at);
+  assert.equal(mi.stripe_invoice_id, 'in_fresh111', 'the stored link is healed to the invoice actually paid');
+  const pays = await sql`select * from market.vendor_payments where monthly_invoice_id=${miId}`;
+  assert.equal(pays.length, 1); assert.equal(pays[0].amount, 4000);
+  const none = await settleStripeInvoicePaid(sql, actor, { id: 'in_zzz999', status: 'paid', amount_paid: 1, metadata: { kind: 'monthly', monthly_invoice_id: crypto.randomUUID() } });
+  assert.equal(none, null, 'a metadata tag pointing at no record matches nothing');
+});
+
 test('manual bookings get the same Stripe treatment (Scott, Dec 17, 2026)', () => {
   const mb = read('netlify/functions/manual-booking.mjs');
   for (const s of ["'stripe invoice'", 'createAndSendStripeInvoiceImported', 'SEASTIDE_NOTE', 'stripeConfigured()'])

@@ -323,7 +323,11 @@ export function verifyStripeSignature(rawBody,header,secret,toleranceSec=300){
 // the vendor's record to PAID automatically). Matches the Stripe
 // invoice id against, in order: bookings.invoice_reference,
 // imported_attendees.stripe_invoice_id, vendor_invoices
-// .stripe_invoice_id. Idempotent — an already-paid record is a no-op,
+// .stripe_invoice_id. Monthly fallback (Dec 29, 2026): when the stored
+// stripe_invoice_id is stale, match vendor_invoices.id against the
+// invoice's metadata.monthly_invoice_id tag (every app-created monthly
+// invoice carries it) and heal the stored link to the invoice actually
+// paid. Idempotent — an already-paid record is a no-op,
 // so duplicate webhook deliveries are safe. Returns what matched.
 export async function settleStripeInvoicePaid(sql,actor,invoice,auditAction='stripe payment received'){
  if(!invoice?.id)return null;
@@ -344,12 +348,21 @@ export async function settleStripeInvoicePaid(sql,actor,invoice,auditAction='str
   await sql.begin(async tx=>{await tx`update market.imported_attendees set payment_status='paid',payment_method='Stripe',payment_reference=${invoice.id},paid_at=coalesce(paid_at,now()),payment_recorded_at=now(),payment_recorded_by=${(actor&&actor.email)||'stripe'} where id=${i.id}`;await audit(tx,actor,auditAction,{id:i.id,invoice_id:invoice.id,imported:true});});
   return {kind:'imported',id:i.id};
  }
- const [mi]=await sql`select * from market.vendor_invoices where stripe_invoice_id=${invoice.id}`;
+ let [mi]=await sql`select * from market.vendor_invoices where stripe_invoice_id=${invoice.id}`;
+ let relinked=false;
+ if(!mi){
+  const metaId=String(invoice.metadata?.monthly_invoice_id||'');
+  if(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(metaId)){
+   [mi]=await sql`select * from market.vendor_invoices where id=${metaId}::uuid`;
+   if(mi)relinked=true;
+  }
+ }
  if(mi){
   const total=Math.max(0,Number(mi.amount||0)-Number(mi.discount||0)+Number(mi.late_fee||0));
   const amountPaid=Number(invoice.amount_paid||total);
   let settled=false;
   await sql.begin(async tx=>{
+   if(relinked)await tx`update market.vendor_invoices set stripe_invoice_id=${invoice.id},updated_at=now() where id=${mi.id}`;
    const [dupe]=await tx`select id from market.vendor_payments where monthly_invoice_id=${mi.id} and note=${'Stripe invoice '+invoice.id}`;
    if(!dupe){
     let vendorId=mi.vendor_id||null;
@@ -359,9 +372,9 @@ export async function settleStripeInvoicePaid(sql,actor,invoice,auditAction='str
    const [s]=await tx`select coalesce(sum(amount),0)::bigint as paid from market.vendor_payments where monthly_invoice_id=${mi.id}`;
    if(Number(s?.paid||0)>=total&&total>0){await tx`update market.vendor_invoices set status='paid',paid_at=coalesce(paid_at,now()),updated_at=now() where id=${mi.id}`;settled=true;}
    else if(Number(s?.paid||0)>0){await tx`update market.vendor_invoices set status='partial',updated_at=now() where id=${mi.id} and status<>'cancelled'`;}
-   await audit(tx,actor,auditAction,{invoice_id:mi.id,stripe_invoice_id:invoice.id,amount:amountPaid,settled});
+   await audit(tx,actor,auditAction,{invoice_id:mi.id,stripe_invoice_id:invoice.id,amount:amountPaid,settled,relinked});
   });
-  return {kind:'monthly',id:mi.id,settled};
+  return {kind:'monthly',id:mi.id,settled,relinked};
  }
  return null;
 }
