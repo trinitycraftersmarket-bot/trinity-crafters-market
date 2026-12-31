@@ -1,5 +1,5 @@
 import {db,identity,audit,queue,flushMail,isUserError} from '../../server/core.mjs';
-import {eventInventory,categoryUsed,vendorIdentityKey} from '../../server/counts.mjs';
+import {eventInventory,categoryUsed,vendorIdentityKey,ensureCategoryClosedColumn} from '../../server/counts.mjs';
 import {ensureProfileSchema} from '../../server/profiles.mjs';
 import {isRegularVendor,regularAwarePrice} from '../../server/pricing.mjs';
 import {ensureHallwayColumns} from '../../server/hallway.mjs';
@@ -41,7 +41,8 @@ export async function eligibleEvents(sql,credit,u){
  await ensureHallwayColumns(sql);
  const [cat]=await sql`select id,name,vendor_limit,active from market.categories where id=${credit.category_id}`;
  if(!cat?.active)return [];
- const events=await sql`select e.*,l.name location,l.address,l.market_name,o.vendor_limit override_limit from market.events e join market.locations l on l.id=e.location_id left join market.event_category_limits o on o.event_id=e.id and o.category_id=${credit.category_id} where e.open and (e.date + coalesce(e.end_time,time '15:00') + interval '1 minute') > (now() at time zone 'America/New_York') and e.id<>${credit.source_event_id} order by e.date,e.start_time`;
+ await ensureCategoryClosedColumn(sql);
+ const events=await sql`select e.*,l.name location,l.address,l.market_name,o.vendor_limit override_limit,o.closed override_closed from market.events e join market.locations l on l.id=e.location_id left join market.event_category_limits o on o.event_id=e.id and o.category_id=${credit.category_id} where e.open and (e.date + coalesce(e.end_time,time '15:00') + interval '1 minute') > (now() at time zone 'America/New_York') and e.id<>${credit.source_event_id} order by e.date,e.start_time`;
  // §50: a regular-flagged vendor's redemption prices at their rate —
  // eligibility and the amount burned both use it (redeemCredit too).
  const regular=await isRegularVendor(sql,{email:u.email});
@@ -49,6 +50,7 @@ export async function eligibleEvents(sql,credit,u){
  for(const e of events){
   const dup=await sql`select 1 from (select b.id from market.bookings b join market.applications a on a.id=b.application_id where b.event_id=${e.id} and lower(trim(a.email))=lower(${u.email}) and (b.status in ('pending','approved','paid') or (b.status='held' and b.hold_until>now())) union all select i.id from market.imported_attendees i where i.event_id=${e.id} and lower(trim(i.email))=lower(${u.email}) and not coalesce(i.cancelled,false)) q limit 1`;
   if(dup.length||e.sold_out)continue;
+  if(e.override_closed)continue; // §152: category closed for that date — never offered as a credit move target
   const limit=categoryCap(e.override_limit,cat.vendor_limit);if(limit>0&&await categoryUsed(sql,e.id,credit.category_id)>=limit)continue;
   const spaces=[];
   for(const space of ['indoor','outdoor','hallway']){
@@ -105,7 +107,8 @@ export async function redeemCredit(sql,{credit_id,event_id,space},u){
   await tx`select pg_advisory_xact_lock(708821)`;await ensureHallwayColumns(tx);
   const [credit]=await tx`select * from market.vendor_credits where id=${credit_id} and lower(email)=lower(${u.email}) for update`;if(!credit||credit.status!=='available'||Number(credit.remaining_amount)<=0)throw Error('This credit is no longer available.');if(String(credit.source_event_id)===String(event_id))throw Error('Choose a different market date for this credit.');
   const [cat]=await tx`select id,name,vendor_limit,active from market.categories where id=${credit.category_id}`;if(!cat?.active)throw Error('This category is not currently available.');
-  const [e]=await tx`select e.*,l.name location,l.address,l.market_name,o.vendor_limit override_limit from market.events e join market.locations l on l.id=e.location_id left join market.event_category_limits o on o.event_id=e.id and o.category_id=${credit.category_id} where e.id=${event_id} and e.open and (e.date + coalesce(e.end_time,time '15:00') + interval '1 minute') > (now() at time zone 'America/New_York') for update of e`;if(!e||e.sold_out)throw Error('That market date is no longer available.');
+  await ensureCategoryClosedColumn(tx);
+  const [e]=await tx`select e.*,l.name location,l.address,l.market_name,o.vendor_limit override_limit,o.closed override_closed from market.events e join market.locations l on l.id=e.location_id left join market.event_category_limits o on o.event_id=e.id and o.category_id=${credit.category_id} where e.id=${event_id} and e.open and (e.date + coalesce(e.end_time,time '15:00') + interval '1 minute') > (now() at time zone 'America/New_York') for update of e`;if(!e||e.sold_out)throw Error('That market date is no longer available.');if(e.override_closed)throw Error('Your category is closed for that date. Choose another market date.');
   const dup=await tx`select 1 from (select b.id from market.bookings b join market.applications a on a.id=b.application_id where b.event_id=${e.id} and lower(trim(a.email))=lower(${u.email}) and (b.status in ('pending','approved','paid') or (b.status='held' and b.hold_until>now())) union all select i.id from market.imported_attendees i where i.event_id=${e.id} and lower(trim(i.email))=lower(${u.email}) and not coalesce(i.cancelled,false)) q limit 1`;if(dup.length)throw Error('You already have a booking or application for that market date.');
   const counts=await categoryAndSpaceCounts(tx,e.id,credit.category_id,space),limit=categoryCap(e.override_limit,cat.vendor_limit);if(limit>0&&Number(counts.category_used)>=limit)throw Error('Your category just filled for that date. Choose another market date.');if(space==='indoor'&&e.indoor_open===false)throw Error('Indoor spaces are closed for that date.');if(space==='outdoor'&&e.outdoor_open===false)throw Error('Outdoor spaces are closed for that date.');if(space==='hallway'&&e.hallway_open===false)throw Error('Hallway spaces are closed for that date.');if(Number(counts.space_used)>=Number(e[space+'_capacity']||0))throw Error('That space just sold out. Choose another option.');
   const price=await regularAwarePrice(tx,{locationId:e.location_id,space,indoorPrice:e.indoor_price,outdoorPrice:e.outdoor_price,hallwayPrice:e.hallway_price,regular:await isRegularVendor(tx,{email:u.email})});if(price<=0)throw Error('That space does not have a valid price.');if(price>Number(credit.remaining_amount))throw Error('This credit does not fully cover that space. Choose a lower-priced space or contact the organizer.');

@@ -130,10 +130,35 @@ export async function categoryUsed(sql,eventId,categoryId){
 // rule that decides "gets offered" can never drift from the rule that
 // decides "can accept" (the Rosalind case: offered a spot her full
 // category would have refused at accept time).
-export function categoryFull(used, limit, exception=false){
+export function categoryFull(used, limit, exception=false, closed=false){
  if(exception)return false;
+ // §152 (Scott, Dec 30, 2026): a category the organizer has CLOSED for
+ // a date (event_category_limits.closed) is full at any count — even
+ // zero bookings — so no new vendor can book it for that date. This is
+ // the one state the limit numbers alone could never express (a limit
+ // only caps how many; an unbooked category always read open).
+ if(closed)return true;
  if(limit==null||Number(limit)<=0)return false;
  return Number(used||0)>=Number(limit);
+}
+
+// §152: the closed flag lives on market.event_category_limits. The
+// column is added lazily in the same add-column-if-not-exists pattern
+// as the §35/§42 columns (identityWithBan runs its ALTER per call).
+// Deliberately NOT flag-guarded: several callers run inside a
+// transaction that can roll back, which would undo the DDL — running
+// the idempotent ALTER every time keeps every reader self-healing.
+export async function ensureCategoryClosedColumn(sql){
+ await sql`alter table market.event_category_limits add column if not exists closed boolean not null default false`;
+}
+
+// §152: the set of category ids CLOSED for one event (per-date override
+// rows flagged closed). Companion to effectiveCategoryLimits — the
+// waitlist engine and capacity guard read closures from here.
+export async function effectiveCategoryClosures(sql,eventId){
+ await ensureCategoryClosedColumn(sql);
+ const rows=await sql`select category_id from market.event_category_limits where event_id=${eventId} and closed`;
+ return new Set(rows.map(r=>String(r.category_id)));
 }
 
 // Effective per-category limits for one event: the per-event override
@@ -165,6 +190,34 @@ export async function ensureCategoryCapsOnePerDate(sql){
   if(done)return;
   const changed=await tx`update market.categories set vendor_limit=1 where active and vendor_limit=0 returning id`;
   await tx`insert into market.audit(actor,action,detail) values('system','category caps set to one per date',${tx.json({count:changed.length,section:'§135'})})`;
+ });
+}
+
+// §152 (Scott, Dec 30, 2026) — one-time closure. Kiss my Crumb (Ciara
+// Taylor: artisan breads, challahs, cookies, pies, brownies, pretzels,
+// cakes) is booked into Bread Baked Goods on Jun 12 / Jul 17 / Sep 11,
+// 2027, and Scott ruled: no other bakers on those dates. Her own
+// category is already full (cap 1, she is the 1), but "Cookies,
+// Cinnamon Rolls etc." — the other category her products fit — sat
+// open on all three dates, and on Jun 12 a leftover override set it
+// to 0 = NO CAP, so any number of cookie bakers could have booked
+// June. This closes Cookies on the three dates via the §152 closed
+// flag and normalizes the June override's limit to the category
+// default of 1, so reopening June later restores the normal cap,
+// not the no-cap leftover. Audit-guarded, runs exactly once — a
+// date Scott reopens by hand afterwards stays reopened.
+export async function ensureCookiesClosedForKissMyCrumb(sql){
+ await ensureCategoryClosedColumn(sql);
+ await sql.begin(async tx=>{
+  await tx`select pg_advisory_xact_lock(708821)`;
+  const [done]=await tx`select id from market.audit where action='cookies closed for Kiss my Crumb dates' limit 1`;
+  if(done)return;
+  const [cat]=await tx`select id from market.categories where name='Cookies, Cinnamon Rolls etc.' limit 1`;
+  const events=cat?await tx`select id,to_char(date,'YYYY-MM-DD') as d from market.events where date::text in ('2027-06-12','2027-07-17','2027-09-11')`:[];
+  for(const e of events){
+   await tx`insert into market.event_category_limits(event_id,category_id,vendor_limit,closed) values(${e.id},${cat.id},1,true) on conflict(event_id,category_id) do update set vendor_limit=1,closed=true`;
+  }
+  await tx`insert into market.audit(actor,action,detail) values('system','cookies closed for Kiss my Crumb dates',${tx.json({count:events.length,section:'§152',category:'Cookies, Cinnamon Rolls etc.',dates:events.map(e=>e.d)})})`;
  });
 }
 
@@ -229,9 +282,13 @@ export async function assertCapacity(sql,event,{space,categoryId,limit,exception
  // callers may pass the raw effective limit (event override ?? category
  // default). The selfKey exemption stays local to this guard: a vendor
  // already counted in the category does not consume a second slot.
- if(categoryFull(inv.categories.get(String(categoryId))||0,limit,exception)){
+ // §152: a category closed for this date blocks like a full one, with
+ // its own message so the organizer sees WHY.
+ const closures=categoryId?await effectiveCategoryClosures(sql,event.id):new Set();
+ const isClosed=closures.has(String(categoryId||''));
+ if(categoryFull(inv.categories.get(String(categoryId))||0,limit,exception,isClosed)){
   const selfInCategory=!!selfKey&&inv.vendors.some(v=>v.key===selfKey&&String(v.category_id||'')===String(categoryId||''));
-  if(!selfInCategory)throw Error('Category is full. Explicitly approve a category exception to continue.');
+  if(!selfInCategory)throw Error(isClosed?'Category is closed for this date. Explicitly approve a category exception to continue.':'Category is full. Explicitly approve a category exception to continue.');
  }
  return inv;
 }

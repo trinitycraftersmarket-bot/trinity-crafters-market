@@ -149,8 +149,13 @@ create table if not exists market.event_category_limits(
   event_id uuid not null references market.events,
   category_id uuid not null references market.categories,
   vendor_limit int not null,
+  -- §152 (Dec 30, 2026): organizer closed this category for this date —
+  -- full at any count. Added live by ensureCategoryClosedColumn
+  -- (server/counts.mjs); declared here so a fresh schema matches.
+  closed boolean not null default false,
   primary key(event_id,category_id)
 );
+alter table market.event_category_limits add column if not exists closed boolean not null default false;
 alter table market.event_category_limits enable row level security;
 revoke all on market.event_category_limits from anon,authenticated;
 

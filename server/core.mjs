@@ -1,7 +1,7 @@
 import postgres from 'postgres';
 import {createClient} from '@supabase/supabase-js';
 import {normalizePhone} from './rules.mjs';
-import {publicCounts,categoryCountRows,ensureCategoryCapsOnePerDate,ensureFireflyPlushToysMove} from './counts.mjs';
+import {publicCounts,categoryCountRows,ensureCategoryCapsOnePerDate,ensureFireflyPlushToysMove,ensureCategoryClosedColumn,ensureCookiesClosedForKissMyCrumb} from './counts.mjs';
 import {ensureHallway} from './hallway.mjs';
 import {ensureCoupons} from './coupons.mjs';
 // User-facing validation failures are thrown as plain Errors all over the
@@ -126,7 +126,7 @@ export async function flushMail(){
  return {sent,failed};
 }
 export async function publicData(){
- const sql=db();await expire(sql);await ensureHallway(sql);await ensureCoupons(sql);await ensureCategoryCapsOnePerDate(sql);await ensureFireflyPlushToysMove(sql);
+ const sql=db();await expire(sql);await ensureHallway(sql);await ensureCoupons(sql);await ensureCategoryCapsOnePerDate(sql);await ensureFireflyPlushToysMove(sql);await ensureCategoryClosedColumn(sql);await ensureCookiesClosedForKissMyCrumb(sql);
  // Live inventory uses the same active vendor records shown on the attendance list.
  // All used-space / used-category numbers come from server/counts.mjs — the
  // single counting function (owner semantics: pending does not reserve;
@@ -134,7 +134,7 @@ export async function publicData(){
  const events=await sql`select e.*,l.name as location,l.address,l.market_name from market.events e join market.locations l on l.id=e.location_id where (e.date + coalesce(e.end_time,time '15:00') + interval '1 minute') > (now() at time zone 'America/New_York') order by e.date,e.start_time`;
  const categories=await sql`select * from market.categories where active order by name`;
  const locations=await sql`select id,name,address,market_name from market.locations order by name`;
- const categoryLimits=await sql`select event_id,category_id,vendor_limit from market.event_category_limits`;
+ const categoryLimits=await sql`select event_id,category_id,vendor_limit,closed from market.event_category_limits`;
  const inventory=await publicCounts(sql);
  for(const e of events){const s=inventory.spaces.get(String(e.id))||{indoor:0,outdoor:0,hallway:0};e.indoor_used=s.indoor;e.outdoor_used=s.outdoor;e.hallway_used=s.hallway;}
  // The old counts query joined every category (active or not); keep that

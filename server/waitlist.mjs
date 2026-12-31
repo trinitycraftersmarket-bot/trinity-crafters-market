@@ -19,7 +19,7 @@
 // in a category is spoken for); at accept time the vendor's own offer is
 // the reservation being consumed, so the re-check reads actual occupancy.
 import {audit, queue} from './core.mjs';
-import {assertCapacity, categoryFull, effectiveCategoryLimits, eventInventory, normalizeSpace, vendorIdentityKey} from './counts.mjs';
+import {assertCapacity, categoryFull, effectiveCategoryLimits, effectiveCategoryClosures, eventInventory, normalizeSpace, vendorIdentityKey} from './counts.mjs';
 import {decisionEmail} from './notifications.mjs';
 import {ensureHallway} from './hallway.mjs';
 import {isRegularVendor, regularAwarePrice} from './pricing.mjs';
@@ -95,6 +95,7 @@ export async function scanWaitlist(tx, eventId, {space = null, actor = 'system'}
   if (!event || !event.open || event.sold_out) return [];
   const inv = await eventInventory(tx, eventId);
   const limits = await effectiveLimits(tx, eventId);
+  const closures = await effectiveCategoryClosures(tx, eventId);
   const created = [];
   const spaces = space ? [normalizeSpace(space)] : ['indoor', 'outdoor', 'hallway'];
   for (const sp of spaces) {
@@ -134,7 +135,7 @@ export async function scanWaitlist(tx, eventId, {space = null, actor = 'system'}
       // burned — and keeps their exact queue position for the next opening.
       // This binds the hallway pass exactly like the others: an open
       // hallway spot never bypasses a full category (§55).
-      if (b.category_id && categoryFull(catUsed.get(String(b.category_id)) || 0, limits.get(String(b.category_id)), b.category_exception)) continue;
+      if (b.category_id && categoryFull(catUsed.get(String(b.category_id)) || 0, limits.get(String(b.category_id)), b.category_exception, closures.has(String(b.category_id)))) continue;
       let row = b;
       if (sp === 'hallway' && b.space !== 'hallway') {
         // §55 cross-area offer: an Indoor-waitlisted vendor is offered

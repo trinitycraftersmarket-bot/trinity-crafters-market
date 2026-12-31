@@ -5,9 +5,9 @@
 // from fresh server payloads (mine / move-requests mine / vendor-credit
 // mine / public / vendor-profile get), and every mutation re-fetches
 // before re-rendering — no optimistic local copies.
-import { api, fn, esc, nice, money } from './api.js?v=20261222-150';
-import { renderVendorFloorPlan } from './floorplan.js?v=20261222-150';
-import { printStatement } from './print.js?v=20261222-150';
+import { api, fn, esc, nice, money } from './api.js?v=20261230-152';
+import { renderVendorFloorPlan } from './floorplan.js?v=20261230-152';
+import { printStatement } from './print.js?v=20261230-152';
 
 // §129 (Scott, Dec 4, 2026): the vendor's own statement opens as a
 // print sheet (print.js printStatement) instead of §127's file
@@ -348,7 +348,9 @@ export function renderVendorApply(ctx, root) {
   const counts = pub.counts || [];
   const usedFor = (eventId, catId) => counts.filter(x => String(x.event_id) === String(eventId) && String(x.category_id) === String(catId)).reduce((n, x) => n + Number(x.used || 0), 0);
   const limitTotal = (event, catId) => (pub.categoryLimits || []).filter(x => String(x.location_id) === String(event.location_id) && String(x.category_id) === String(catId)).reduce((n, x) => n + Number(x.capacity || 0), 0);
+  const closedFor = (eventId, catId) => (pub.categoryLimits || []).some(x => String(x.event_id) === String(eventId) && String(x.category_id) === String(catId) && x.closed === true);
   const categoryOkFor = (event, catId) => {
+    if (event && closedFor(event.id, catId)) return false; // §152: the organizer closed this category for this date
     const limit = limitTotal(event, catId);
     return limit > 0 ? (limit - usedFor(event.id, catId)) > 0 : true;
   };

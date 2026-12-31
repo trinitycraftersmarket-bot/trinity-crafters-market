@@ -6,10 +6,10 @@
 // in the shared sheet system, every mutation re-fetches, and a save only
 // ever sends the fields it means to change (§5 R-7: the event-capacity
 // floor now bites only when capacity is actually reduced, server-side).
-import { api, esc, money, nice, niceShort, clock, getToken } from './api.js?v=20261222-150';
-import { standardizeArea, findVendorSpot, spotLabel } from './floorplan.js?v=20261222-150';
-import { vendorIdentityKey, normalizeSpace } from './data.js?v=20261222-150';
-import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261222-150';
+import { api, esc, money, nice, niceShort, clock, getToken } from './api.js?v=20261230-152';
+import { standardizeArea, findVendorSpot, spotLabel } from './floorplan.js?v=20261230-152';
+import { vendorIdentityKey, normalizeSpace } from './data.js?v=20261230-152';
+import { warningsFor, banFor, warningsHistoryHtml, warnSheet, banSheet, unbanSheet } from './discipline.js?v=20261230-152';
 
 const stamp = v => v ? new Date(v).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
 const intOr = (v, f) => { const n = parseInt(v, 10); return Number.isInteger(n) && n >= 0 ? n : f; };
@@ -206,7 +206,8 @@ export function renderCategories(ctx, root) {
     return {
       used: row ? Number(row.used || 0) : 0,
       limit: row?.vendor_limit ?? override?.vendor_limit ?? c.vendor_limit ?? 0,
-      overridden: !!override
+      overridden: !!override,
+      closed: !!override?.closed
     };
   };
 
@@ -264,7 +265,9 @@ export function renderCategories(ctx, root) {
           const eff = effective(eventId, c);
           // Limit 0 means NO cap (owner ruling): never "Closed", and the
           // count reads "N booked · no cap" instead of a misleading "of 0".
-          const chip = eff.limit === 0 ? '<span class="status ok">No cap</span>' : eff.used >= eff.limit ? '<span class="status warn">Full</span>' : '<span class="status ok">Open</span>';
+          // §152: "Closed" is its own state — the organizer closed the
+          // category for this date (override.closed), whatever the count.
+          const chip = eff.closed ? '<span class="status warn">Closed</span>' : eff.limit === 0 ? '<span class="status ok">No cap</span>' : eff.used >= eff.limit ? '<span class="status warn">Full</span>' : '<span class="status ok">Open</span>';
           return `<div class="mini-row"><span><strong>${esc(c.name)}</strong> · ${eff.limit === 0 ? eff.used + ' booked · no cap' : eff.used + ' of ' + eff.limit + ' booked'}${eff.overridden ? ' · <em>date override</em>' : ''}</span>${chip}</div>`;
         }).join('') || '<p class="note">No active categories.</p>'}</div>
         <h3 class="section-title">Change one category for this date</h3>
@@ -273,6 +276,7 @@ export function renderCategories(ctx, root) {
             <label class="picker-label">Category<select id="su-limit-category" class="picker">${active.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}</select></label>
             <label class="picker-label">Vendors allowed for this date<input id="su-limit-value" class="picker" type="number" min="0" value="1"></label>
           </div>
+          <label class="checkline"><input type="checkbox" id="su-limit-closed"> Close this category for this date — no new vendors can book it (reopen any time by unticking and saving)</label>
           <div class="vendor-actions"><button class="btn primary small">Save date override</button></div>
         </form>
       </div>
@@ -293,17 +297,19 @@ export function renderCategories(ctx, root) {
     const eventSel = root.querySelector('#su-cat-event');
     const catSel = root.querySelector('#su-limit-category');
     const valInput = root.querySelector('#su-limit-value');
+    const closedBox = root.querySelector('#su-limit-closed');
     const syncValue = () => {
       const c = active.find(x => String(x.id) === String(catSel.value));
-      if (c) valInput.value = effective(eventId, c).limit;
+      if (c) { const eff = effective(eventId, c); valInput.value = eff.limit; if (closedBox) { closedBox.checked = eff.closed; valInput.disabled = eff.closed; } }
     };
     if (catSel) { syncValue(); catSel.onchange = syncValue; }
+    if (closedBox) closedBox.onchange = () => { valInput.disabled = closedBox.checked; };
     eventSel.onchange = e => { catView.eventId = e.target.value; draw(); };
     root.querySelector('#su-limit-form').onsubmit = async e => {
       e.preventDefault();
       try {
-        await api('event-category-limit', { event_id: eventId, category_id: catSel.value, vendor_limit: intOr(valInput.value, 0) });
-        ctx.toast('Date override saved. The wait-list scan ran for any newly opened spots.');
+        await api('event-category-limit', { event_id: eventId, category_id: catSel.value, vendor_limit: intOr(valInput.value, 0), closed: !!closedBox?.checked });
+        ctx.toast(closedBox?.checked ? 'Category closed for this date.' : 'Date override saved. The wait-list scan ran for any newly opened spots.');
         await ctx.refreshAdmin();
         draw();
       } catch (err) { ctx.toast(err.message, true); }

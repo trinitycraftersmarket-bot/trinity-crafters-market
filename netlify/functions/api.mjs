@@ -1,7 +1,7 @@
 import {staffActionAllowed,hasStaffPermission} from '../../server/permissions.mjs';
 import {ready,db,supa,identity,identityWithBan,banned,expire,audit,queue,publicData,flushMail,isUserError} from '../../server/core.mjs';
 import {normalizePhone} from '../../server/rules.mjs';
-import {eventInventory,categoryUsed,assertCapacity,vendorIdentityKey} from '../../server/counts.mjs';
+import {eventInventory,categoryUsed,assertCapacity,vendorIdentityKey,ensureCategoryClosedColumn} from '../../server/counts.mjs';
 import {syncInspection} from '../../server/twins.mjs';
 import {acceptOffer,declineOffer,ensureWaitlistSchema,offerAnyway,resolveOffers,scanWaitlist} from '../../server/waitlist.mjs';
 import {decisionEmail} from '../../server/notifications.mjs';
@@ -310,7 +310,8 @@ export async function categoryScanConflicts(sql,matchedCategories,dateIds=[]){
   const ids=[...new Set((dateIds||[]).map(String).filter(Boolean))];
   for(const eventId of ids){
    const [event]=await sql`select id,date from market.events where id=${eventId}`;if(!event)continue;
-   const [override]=await sql`select vendor_limit from market.event_category_limits where event_id=${event.id} and category_id=${cat.id}`;
+   await ensureCategoryClosedColumn(sql);
+   const [override]=await sql`select vendor_limit,closed from market.event_category_limits where event_id=${event.id} and category_id=${cat.id}`;
    // Effective limit = per-event override ?? category default, and a
    // limit of 0 means NO per-category cap (server/counts.mjs semantics;
    // owner ruling on the Holly case, Oct 22) — it never flags a category
@@ -319,6 +320,7 @@ export async function categoryScanConflicts(sql,matchedCategories,dateIds=[]){
    // Advisory AI scan; the used count comes from the single counting
    // function (server/counts.mjs) like every other capacity number.
    const used=await categoryUsed(sql,event.id,cat.id);
+   if(override?.closed)conflicts.push({event_id:event.id,category:cat.name,used,limit,reason:'Category is closed for this date'});
    if(limit>0&&used>=limit)conflicts.push({event_id:event.id,category:cat.name,used,limit,reason:'Category limit is already reached'});
   }
  }
@@ -672,7 +674,7 @@ ${description}`;
  // All availability numbers come from the single counting function
  // (server/counts.mjs): pending does not reserve, twins count once.
  const inv=await eventInventory(tx,event.id);
- const [override]=await tx`select vendor_limit from market.event_category_limits where event_id=${event.id} and category_id=${cat.id}`; const effectiveCategoryLimit=override?.vendor_limit??cat.vendor_limit; const categoryFull=Number(effectiveCategoryLimit)>0&&!p.exception?.trim()&&(inv.categories.get(String(cat.id))||0)>=Number(effectiveCategoryLimit);
+ await ensureCategoryClosedColumn(tx); const [override]=await tx`select vendor_limit,closed from market.event_category_limits where event_id=${event.id} and category_id=${cat.id}`; const effectiveCategoryLimit=override?.vendor_limit??cat.vendor_limit; const categoryFull=!p.exception?.trim()&&(override?.closed===true||(Number(effectiveCategoryLimit)>0&&(inv.categories.get(String(cat.id))||0)>=Number(effectiveCategoryLimit)));
  const spaceFull=(inv[d.space]||0)>=event[d.space+'_capacity'];
  const areaClosed=d.space==='indoor'?event.indoor_open===false:d.space==='hallway'?event.hallway_open===false:event.outdoor_open===false;
  const waitlist=event.sold_out||areaClosed||categoryFull||spaceFull;
@@ -1197,7 +1199,7 @@ trinitycraftersmarket@gmail.com`;
     if(spaceUsed>=spaceCapacity&&!overCapacity)throw Error(marketDateLabel(event.date)+': '+d.space+' space is sold out.');
     if(overCapacity&&(event.sold_out||spaceClosed||spaceUsed>=spaceCapacity))overridden.push({event_id:event.id,space:d.space,used:spaceUsed,capacity:spaceCapacity,sold_out:!!event.sold_out,space_closed:spaceClosed});
     const duplicate=await tx`select b.id from market.bookings b join market.applications a on a.id=b.application_id where b.event_id=${event.id} and b.status in ('pending','waitlist','approved','held','paid') and (a.user_id=${attempt.user_id} or lower(a.email)=lower(${attempt.email}) or regexp_replace(a.phone,'[^0-9]','','g')=${phone}) limit 1`;if(duplicate.length)throw Error(marketDateLabel(event.date)+': this vendor already has an application or booking.');
-    const [limitOverride]=await tx`select vendor_limit from market.event_category_limits where event_id=${event.id} and category_id=${cat.id}`;const categoryLimit=limitOverride?.vendor_limit??cat.vendor_limit,categoryException=Number(categoryLimit)>0&&(inv.categories.get(String(cat.id))||0)>=Number(categoryLimit);
+    await ensureCategoryClosedColumn(tx);const [limitOverride]=await tx`select vendor_limit,closed from market.event_category_limits where event_id=${event.id} and category_id=${cat.id}`;const categoryLimit=limitOverride?.vendor_limit??cat.vendor_limit,categoryException=limitOverride?.closed===true||(Number(categoryLimit)>0&&(inv.categories.get(String(cat.id))||0)>=Number(categoryLimit));
     const basePrice=await regularAwarePrice(tx,{locationId:event.location_id,space:d.space,indoorPrice:event.indoor_price,outdoorPrice:event.outdoor_price,hallwayPrice:event.hallway_price,regular:regularVendor});
     const bookingPrice=coupon?applyCouponPrice(basePrice,coupon.percent):basePrice;
     if(coupon)couponPrices.push({event_id:event.id,space:d.space,base_price:basePrice,final_price:bookingPrice});
@@ -1526,8 +1528,15 @@ trinitycraftersmarket@gmail.com`;
  if(action==='event-category-limit'){
   if(!u.admin)return json({error:'Organizer access only'},403);
   if(!p.event_id||!p.category_id||!Number.isInteger(p.vendor_limit)||p.vendor_limit<0)throw Error('Choose a category and valid limit.');
-  await sql`insert into market.event_category_limits(event_id,category_id,vendor_limit) values(${p.event_id},${p.category_id},${p.vendor_limit}) on conflict(event_id,category_id) do update set vendor_limit=excluded.vendor_limit`;
-  await audit(sql,u,'event category limit',p);await sql.begin(async tx=>{await tx`select pg_advisory_xact_lock(708821)`;await scanWaitlist(tx,p.event_id,{actor:u});});await flushMail();return json({ok:true});
+  // §152: optional closed flag — close (or reopen) the category for
+  // this date. Omitted means "leave as it is", so older callers that
+  // only set the number never silently reopen a closed category.
+  if(p.closed!==undefined&&typeof p.closed!=='boolean')throw Error('Choose a category and valid limit.');
+  await ensureCategoryClosedColumn(sql);
+  const [existingLimit]=await sql`select closed from market.event_category_limits where event_id=${p.event_id} and category_id=${p.category_id}`;
+  const closedVal=typeof p.closed==='boolean'?p.closed:(existingLimit?.closed??false);
+  await sql`insert into market.event_category_limits(event_id,category_id,vendor_limit,closed) values(${p.event_id},${p.category_id},${p.vendor_limit},${closedVal}) on conflict(event_id,category_id) do update set vendor_limit=excluded.vendor_limit,closed=excluded.closed`;
+  await audit(sql,u,'event category limit',{...p,closed:closedVal});await sql.begin(async tx=>{await tx`select pg_advisory_xact_lock(708821)`;await scanWaitlist(tx,p.event_id,{actor:u});});await flushMail();return json({ok:true});
  }
  if(action==='imported-invoice-status'){
   if(!u.admin)return json({error:'Organizer access only'},403);
